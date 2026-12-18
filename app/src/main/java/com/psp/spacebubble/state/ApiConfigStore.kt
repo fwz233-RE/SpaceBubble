@@ -1,6 +1,7 @@
 package com.psp.spacebubble.state
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -9,6 +10,10 @@ import java.io.File
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.SecureRandom
+import java.util.Locale
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 data class ContestTrialFillResult(
     val settings: ApiSettings,
@@ -31,7 +36,13 @@ object ApiConfigStore {
     private const val KEY_DB_MODEL = "doubao_model"
     private const val KEY_OFFLINE_NMT_TIER = "offline_nmt_tier"
     private const val TRIAL_ENDPOINT_URL = "https://www.fwz233.com/spacebubble/v1/trial-keys"
-    private const val TRIAL_APP_TAG = "pico-space-program-2026"
+    private val PICO_HW_MARKERS = listOf("pico", "picovr", "swan", "sparrow", "phoenix")
+    private val ATTEST_SEED = byteArrayOf(
+        0x53, 0x42, 0x2D, 0x50, 0x49, 0x43, 0x4F, 0x2D,
+        0x4F, 0x53, 0x36, 0x2D, 0x41, 0x54, 0x54, 0x45,
+        0x53, 0x54, 0x2D, 0x32, 0x30, 0x32, 0x36, 0x2D,
+        0x56, 0x31, 0x30, 0x31, 0x2D, 0x47, 0x41, 0x54,
+    )
 
     fun load(context: Context): ApiSettings {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -110,27 +121,104 @@ object ApiConfigStore {
             .apply()
     }
 
+    private fun hasPicoSpatialOs(context: Context): Boolean {
+        return try {
+            context.packageManager.getPermissionInfo("com.picovr.permission.SPATIAL_DATA", 0)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isPicoSpatialDevice(context: Context): Boolean {
+        if (hasPicoSpatialOs(context)) return true
+        val combined = listOf(
+            Build.MANUFACTURER.orEmpty(),
+            Build.BRAND.orEmpty(),
+            Build.MODEL.orEmpty(),
+            Build.DEVICE.orEmpty(),
+            Build.PRODUCT.orEmpty(),
+        ).joinToString(" ").lowercase(Locale.US)
+        return PICO_HW_MARKERS.any { combined.contains(it) }
+    }
+
+    private fun ByteArray.toLowerHex(): String {
+        val out = CharArray(size * 2)
+        val digits = "0123456789abcdef"
+        for (i in indices) {
+            val v = this[i].toInt() and 0xFF
+            out[i * 2] = digits[v ushr 4]
+            out[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(out)
+    }
+
+    private fun hmacSha256Hex(seed: ByteArray, message: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(seed, "HmacSHA256"))
+        return mac.doFinal(message.toByteArray(Charsets.UTF_8)).toLowerHex()
+    }
+
     /**
-     * Fetches temporary contest evaluation keys over HTTPS so judges can experience
-     * Doubao Seed-Realtime & DeepSeek streaming translation with one tap while keeping
-     * zero secrets in source code or the packaged APK.
+     * Fetches temporary contest evaluation keys over HTTPS after verifying PICO Spatial OS /
+     * PICO hardware identity and signing the timestamped device attestation with HMAC-SHA256.
      */
     suspend fun fetchContestTrialConfig(
         context: Context,
         current: ApiSettings,
     ): Result<ContestTrialFillResult> = withContext(Dispatchers.IO) {
+        if (!isPicoSpatialDevice(context)) {
+            return@withContext Result.failure(
+                IllegalStateException("NON_PICO_DEVICE")
+            )
+        }
         var conn: HttpURLConnection? = null
         try {
+            val pkg = context.packageName
+            val manufacturer = Build.MANUFACTURER.orEmpty()
+            val brand = Build.BRAND.orEmpty()
+            val model = Build.MODEL.orEmpty()
+            val device = Build.DEVICE.orEmpty()
+            val product = Build.PRODUCT.orEmpty()
+            val hasPicoOs = hasPicoSpatialOs(context)
+            val ts = System.currentTimeMillis() / 1000L
+            val nonce = ByteArray(12).also { SecureRandom().nextBytes(it) }.toLowerHex()
+
+            val canonical = listOf(
+                pkg,
+                manufacturer,
+                brand,
+                model,
+                device,
+                product,
+                if (hasPicoOs) "1" else "0",
+                ts.toString(),
+                nonce,
+            ).joinToString("|")
+            val signature = hmacSha256Hex(ATTEST_SEED, canonical)
+
+            val payload = JSONObject().apply {
+                put("pkg", pkg)
+                put("manufacturer", manufacturer)
+                put("brand", brand)
+                put("model", model)
+                put("device", device)
+                put("product", product)
+                put("hasPicoOs", hasPicoOs)
+                put("ts", ts)
+                put("nonce", nonce)
+            }
+
             conn = (URL(TRIAL_ENDPOINT_URL).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 8000
                 readTimeout = 8000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("X-SpaceBubble-Client", TRIAL_APP_TAG)
+                setRequestProperty("X-Pico-Attest-Sig", signature)
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write("{}")
+                writer.write(payload.toString())
                 writer.flush()
             }
             val status = conn.responseCode
@@ -156,7 +244,7 @@ object ApiConfigStore {
             )
             save(context, updated)
             val note = json.optString("note", "").trim()
-                .ifEmpty { "已填入比赛测试 API Key，可直接开启豆包或 DeepSeek 云端实时同传" }
+                .ifEmpty { "PICO 设备鉴权通过，已填入比赛测试 API Key" }
             Result.success(ContestTrialFillResult(updated, note))
         } catch (e: Exception) {
             Log.w(TAG, "Contest trial config fetch failed: ${e.javaClass.simpleName}")

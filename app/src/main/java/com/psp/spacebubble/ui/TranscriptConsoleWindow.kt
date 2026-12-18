@@ -256,9 +256,14 @@ fun TranscriptConsoleWindow() {
                                                 }
                                                 SpaceBubbleStore.updateStatusBanner(filled.bannerMessage)
                                                 trialFeedback = "已自动填入两个测试 API Key，可直接正常使用云端实时同传"
-                                            }.onFailure {
-                                                trialFeedback = "拉取失败，请确认头显已联网后重试"
-                                                SpaceBubbleStore.updateStatusBanner("获取测试 API Key 失败，请检查网络连接")
+                                            }.onFailure { err ->
+                                                val isNonPico = err.message == "NON_PICO_DEVICE"
+                                                trialFeedback = if (isNonPico) {
+                                                    "设备鉴权未通过：测试通道仅限 PICO 空间设备使用"
+                                                } else {
+                                                    "PICO 设备鉴权或拉取失败，请确认头显已联网后重试"
+                                                }
+                                                SpaceBubbleStore.updateStatusBanner(trialFeedback)
                                             }
                                         }
                                     }
