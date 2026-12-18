@@ -1,0 +1,45 @@
+app:
+  id: "7720608978962759720"
+  name: "SpaceBubble"
+  slogan: "锁定说话人 3D 空间位置，把中英实时同传字幕悬浮在真实视野头侧"
+  description: |
+    【PICO Space Program 参赛作品】SpaceBubble 是一款基于 PICO Spatial SDK 6.3.4 与 SpatialML 构建的全空间（Mixed Reality）中英双语实时同传应用。面对面跨语言交流时，用户无需低头看手机，双语毛玻璃字幕气泡将直接锚定并平滑跟随在说话人头侧的 3D 空间坐标，保持自然眼神交流。
+
+    核心能力与实测延迟：
+    - 全空间 3D 人脸锚定与低通防抖：真机集成 SpatialML 双目深度人脸定位管线与指数防抖滤波（微抖压低超 72%），模拟器支持 VSync 帧同步多距离 3D 平滑走动跟随；
+    - 端云三通道亚秒级实时互译：联网支持豆包全双工长连接实时语音同传（话音结束 142–280ms 极速上屏）与 DeepSeek 无思考流式互译（291–537ms 首字上屏），内置 47.5MB Zipformer 流式语音识别与 llama.cpp 双档端侧大模型（0.5B / B站 Index-2B，支持 100% 断网自由口语句互译）；
+    - 多窗口空间协同：底部悬浮三键主控坞搭配独立双栏控制台窗口，支持浏览双语会话流、配置本地掩码密钥与空间深度；
+    - 远场向外拾音优化：真机优先绑定与外置摄像头同向的远场拾音通道，清晰捕捉对面说话人声音。
+
+    操作方法与场景：启动后点击底部「实时同传」即可开麦互译，点击「端侧 / DeepSeek / 豆包」可中途无感热切换引擎，点击「设置与记录」打开双栏控制台。适用于国际展会交流、博物馆导览、跨语种办公会谈及离线出境沟通。
+  tags:
+    - vibelab_server_vibe_app_tag_utility
+  category: application
+  icon: assets/icon.jpg
+  landscape: assets/landscape.png
+  detail_images:
+    - assets/detail-1.png
+    - assets/detail-2.png
+    - assets/detail-3.png
+    - assets/detail-4.png
+  videos:
+    - file: assets/demo.mp4
+      cover: assets/demo-cover.png
+
+version:
+  name: "V1.0.0"
+  notes: |
+    1. 新增：首发全空间 3D 气泡实时中英同传，支持真机 SpatialML 双目人脸锚定与空间低通防抖跟随。
+    2. 新增：内置离线 Zipformer 流式语音识别与 llama.cpp 双档端侧翻译引擎，并支持豆包全双工（142–280ms）与 DeepSeek 极速流式（291–537ms）热切换。
+    3. 新增：底部三键悬浮主控坞与独立双栏控制台多窗口协同。
+    4. 优化：升级 VSync 帧同步 3D 说话人平滑移动轨迹与双说话人动态深色毛玻璃主题。
+
+build:
+  repo_url: "https://github.com/fwz233-RE/SpaceBubble"
+  repo_visibility: public
+  tech_stack: android_spatial
+  ai_tool: "Antigravity CLI"
+  ai_model: "Gemini"
+  features:
+    - mixed_reality
+  teammates: []

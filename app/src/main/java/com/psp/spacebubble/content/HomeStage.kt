@@ -16,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.platform.LocalContext
 import com.pico.spatial.core.ecs.AnchorComponent
 import com.pico.spatial.core.ecs.AnchorEntity
@@ -872,6 +873,7 @@ fun HomeStage() {
                             )
                         }
                         "switch_speaker" -> SpaceBubbleStore.switchSpeaker()
+                        "toggle_walk" -> SpaceBubbleStore.toggleWalking()
                         "open_console" -> navigator.openWindowContainer(CONSOLE_WINDOW_ID, CONSOLE_WINDOW_TAG)
                         "close_console" -> navigator.closeWindowContainer(CONSOLE_WINDOW_ID, CONSOLE_WINDOW_TAG)
                     }
@@ -906,14 +908,26 @@ fun HomeStage() {
         }
     }
 
-    // Drive smooth 30Hz 3D speaker tracking (real-device SpatialML Readback camera anchor when locked,
-    // steady forward HUD when real headset awaits face lock, or smooth 3D trajectory on Emulator);
-    // throttle Compose telemetry to 2Hz.
+    // Drive VSync-locked 3D speaker tracking (real-device SpatialML Readback camera anchor when locked,
+    // steady forward HUD when real headset awaits face lock, or silky-smooth 3D trajectory on Emulator);
+    // throttle Compose telemetry updates to 2Hz.
     LaunchedEffect(Unit) {
         var ringYaw = 0f
-        var frameCount = 0
+        var telemetryAccumSec = 0f
+        var lastFrameNanos = 0L
         var wasRealFaceLocked = false
         while (true) {
+            val dtSec = withFrameNanos { nowNanos ->
+                val prev = lastFrameNanos
+                lastFrameNanos = nowNanos
+                if (prev == 0L) 0.016f else ((nowNanos - prev) / 1_000_000_000f).coerceIn(0.002f, 0.05f)
+            }
+            telemetryAccumSec += dtSec
+            val shouldPublishTelemetry = telemetryAccumSec >= 0.50f
+            if (shouldPublishTelemetry) {
+                telemetryAccumSec = 0f
+            }
+
             val snapshot = SpaceBubbleStore.state.value
             val liveFace = faceTracker.trackState.value
             val liveCamPos = if (liveFace.hasFaceLock) liveFace.cameraSpacePosition else null
@@ -928,6 +942,7 @@ fun HomeStage() {
                 val (smoothCam, rawDeltaMm, smoothDeltaMm) = realFaceSmoother.filter(
                     raw = liveCamPos,
                     enabled = snapshot.smoothingEnabled,
+                    dtSec = dtSec,
                 )
                 val anchor = owner.cameraBubbleAnchor
                 val bubble = owner.bubblePanelEntity
@@ -949,11 +964,12 @@ fun HomeStage() {
                         rotationOffset = Quat.identity()
                     }
                 }
-                if (frameCount % 15 == 0) {
+                if (shouldPublishTelemetry) {
                     SpaceBubbleStore.updatePose(
                         SpeakerSpatialPose(
                             rawPosition = liveCamPos,
                             smoothedPosition = smoothCam,
+                            avatarPosition = smoothCam,
                             headOffsetY = 0f,
                             bubbleOffsetX = 0.30f,
                             bubbleOffsetY = 0.08f,
@@ -989,11 +1005,12 @@ fun HomeStage() {
                         setEulerAngles(EulerAngles(0f, 0f, 0f))
                     }
                 }
-                if (frameCount % 15 == 0) {
+                if (shouldPublishTelemetry) {
                     SpaceBubbleStore.updatePose(
                         SpeakerSpatialPose(
                             rawPosition = steadyCamOffset,
                             smoothedPosition = steadyCamOffset,
+                            avatarPosition = steadyCamOffset,
                             headOffsetY = 0f,
                             bubbleOffsetX = 0f,
                             bubbleOffsetY = 0f,
@@ -1016,25 +1033,25 @@ fun HomeStage() {
                 }
 
                 val pose = motionSimulator.step(
-                    dtSec = 0.033f,
+                    dtSec = dtSec,
                     isWalking = snapshot.isWalking,
                     depthPreset = snapshot.depthPreset,
                     speaker = snapshot.activeSpeaker,
                     smoothingEnabled = snapshot.smoothingEnabled,
                 )
-                if (frameCount % 15 == 0) {
+                if (shouldPublishTelemetry) {
                     SpaceBubbleStore.updatePose(pose)
                 }
 
-                val rawPos = pose.rawPosition
+                val avatarPos = pose.avatarPosition
                 val smoothPos = pose.smoothedPosition
                 owner.speakerRoot?.components?.get(TransformComponent::class.java)?.apply {
-                    setPosition(rawPos)
-                    val yawToUser = Math.toDegrees(atan2(-rawPos.x.toDouble(), -rawPos.z.toDouble())).toFloat()
+                    setPosition(avatarPos)
+                    val yawToUser = Math.toDegrees(atan2(-avatarPos.x.toDouble(), -avatarPos.z.toDouble())).toFloat()
                     setEulerAngles(EulerAngles(0f, yawToUser * 0.45f, 0f))
                 }
 
-                ringYaw = (ringYaw + 1.0f) % 360f
+                ringYaw = (ringYaw + 30.0f * dtSec) % 360f
                 owner.haloRingEntity?.components?.get(TransformComponent::class.java)?.apply {
                     setEulerAngles(EulerAngles(0f, ringYaw, 0f))
                 }
@@ -1050,8 +1067,6 @@ fun HomeStage() {
                     setEulerAngles(EulerAngles(0f, faceYaw * 0.55f, 0f))
                 }
             }
-            frameCount++
-            delay(33L)
         }
     }
 

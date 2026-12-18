@@ -83,6 +83,7 @@ data class BubbleMessage(
 data class SpeakerSpatialPose(
     val rawPosition: Vector3 = Vector3(-0.24f, 0.02f, -1.72f),
     val smoothedPosition: Vector3 = Vector3(-0.24f, 0.02f, -1.72f),
+    val avatarPosition: Vector3 = Vector3(-0.24f, 0.02f, -1.72f),
     val headOffsetY: Float = 1.54f,
     val bubbleOffsetX: Float = 0.44f,
     val bubbleOffsetY: Float = 1.56f,

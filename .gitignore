@@ -50,3 +50,30 @@ api_config.json
 .env.*
 *.env
 secrets.*
+
+# >>> pico-cli managed: do not edit >>>
+/.claude/skills/pico-spatial-app-designer/
+/.claude/skills/porting-android-app/
+/.claude/skills/scene-inspector/
+/.claude/skills/spatial-accessibility/
+/.claude/skills/spatial-app-dev-workflow/
+/.claude/skills/spatial-app-onboarding/
+/.claude/skills/spatial-app-performance-analysis/
+/.claude/skills/spatial-app-performance-workflow/
+/.claude/skills/spatial-bundle-scene-reader/
+/.claude/skills/spatial-design-to-app/
+/.claude/skills/spatial-editor/
+/.claude/skills/spatial-quality-review/
+/.claude/skills/spatial-sdk-guideline/
+/.claude/skills/spatial-sdk-scene-builder/
+/.claude/skills/spatial-sdk-update/
+/.claude/skills/spatialml-debugging/
+/.claude/skills/spatialml/
+/.claude/skills/threejs-to-spatial/
+/PICO-SPATIAL-AGENTIC-TOOLS.AGENTS.md
+/.pico-env.json
+/.pico/
+/.pico-setup-resources.*.tmp/
+# <<< pico-cli managed <<<
+.vibelab/
+/assets/

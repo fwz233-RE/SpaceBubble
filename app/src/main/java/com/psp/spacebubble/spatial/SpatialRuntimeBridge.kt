@@ -7,12 +7,14 @@ import com.psp.spacebubble.state.SpeakerId
 import com.psp.spacebubble.state.SpeakerSpatialPose
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Exponential smoothing filter for 3D head XYZ coordinates to remove stereo-depth
- * micro-jitter before placing the floating AttachmentPanel speech bubble.
+ * Frame-rate-independent exponential smoothing filter for 3D head XYZ coordinates
+ * to remove stereo-depth micro-jitter before placing the floating AttachmentPanel speech bubble.
  */
 class SpatialPoseSmoother(
     private val alpha: Float = 0.16f,
@@ -27,15 +29,19 @@ class SpatialPoseSmoother(
         prevSmoothed = initial
     }
 
-    fun filter(raw: Vector3, enabled: Boolean): Triple<Vector3, Float, Float> {
+    fun filter(raw: Vector3, enabled: Boolean, dtSec: Float = 0.033f): Triple<Vector3, Float, Float> {
         val currentSmoothed = smoothed
+        val clampedDt = dtSec.coerceIn(0.001f, 0.10f)
+        val effectiveAlpha = (1.0 - (1.0 - alpha.toDouble()).pow((clampedDt * 30f).toDouble()))
+            .toFloat()
+            .coerceIn(0.01f, 1.0f)
         val next = if (!enabled || currentSmoothed == null) {
             raw
         } else {
             Vector3(
-                currentSmoothed.x + (raw.x - currentSmoothed.x) * alpha,
-                currentSmoothed.y + (raw.y - currentSmoothed.y) * alpha,
-                currentSmoothed.z + (raw.z - currentSmoothed.z) * alpha,
+                currentSmoothed.x + (raw.x - currentSmoothed.x) * effectiveAlpha,
+                currentSmoothed.y + (raw.y - currentSmoothed.y) * effectiveAlpha,
+                currentSmoothed.z + (raw.z - currentSmoothed.z) * effectiveAlpha,
             )
         }
         val rawDeltaMm = prevRaw?.let { distanceMeters(it, raw) * 1000f } ?: 0f
@@ -55,12 +61,18 @@ class SpatialPoseSmoother(
 }
 
 /**
- * Generates realistic 3D spatial trajectories in right-handed meters for Emulator Demo mode,
- * including subtle stereo-depth noise so the anti-jitter smoother is measurably exercised.
+ * Generates smooth, VSync-friendly 3D human trajectories in right-handed meters for Emulator Demo mode,
+ * keeping the human avatar's physical motion completely free of sensor vibration while exercising
+ * the stereo-depth anti-jitter filter on the simulated sensor stream.
  */
 class SpeakerMotionSimulator {
-    private val smoother = SpatialPoseSmoother(alpha = 0.18f)
-    private var timeSec = 0f
+    private val rawSensorSmoother = SpatialPoseSmoother(alpha = 0.18f)
+    private val bubbleFollowSmoother = SpatialPoseSmoother(alpha = 0.28f)
+    private var walkPhaseSec = 0f
+    private var ambientPhaseSec = 0f
+    private var walkBlend = 1f
+    private var anchorX: Float? = null
+    private var anchorZ: Float? = null
 
     fun step(
         dtSec: Float,
@@ -69,31 +81,43 @@ class SpeakerMotionSimulator {
         speaker: SpeakerId,
         smoothingEnabled: Boolean,
     ): SpeakerSpatialPose {
-        if (isWalking) {
-            timeSec += dtSec
-        }
-        val speakerBaseX = if (speaker == SpeakerId.ALEX_EN) -0.24f else -0.18f
-        val walkX = if (isWalking) sin(timeSec * 0.65f) * 0.14f else 0f
-        val walkZ = if (isWalking) cos(timeSec * 0.45f) * 0.16f else 0f
-        val breathY = sin(timeSec * 2.1f) * 0.010f
+        val dt = dtSec.coerceIn(0.001f, 0.05f)
+        ambientPhaseSec += dt
 
-        // Synthetic stereo-depth sensor micro-jitter (~10-18mm RMS) to benchmark smoothing
-        val jitterX = sin(timeSec * 19.3f) * 0.008f
-        val jitterY = cos(timeSec * 23.7f) * 0.006f
-        val jitterZ = sin(timeSec * 29.1f + PI.toFloat() / 3f) * 0.014f
+        val targetWalkBlend = if (isWalking) 1f else 0f
+        walkBlend += (targetWalkBlend - walkBlend) * (1f - exp(-dt * 2.4f))
+        walkPhaseSec += dt * walkBlend
 
-        // Full-body realistic human GLB has feet at y = 0.0m, head at y ≈ 1.56m (eye-level ~1.50m)
-        val baseX = speakerBaseX + walkX
+        val targetSpeakerX = if (speaker == SpeakerId.ALEX_EN) -0.24f else -0.18f
+        val curX = anchorX?.let { it + (targetSpeakerX - it) * (1f - exp(-dt * 3.0f)) } ?: targetSpeakerX
+        val curZ = anchorZ?.let { it + (depthPreset.zMeters - it) * (1f - exp(-dt * 2.5f)) } ?: depthPreset.zMeters
+        anchorX = curX
+        anchorZ = curZ
+
+        // Gentle, continuous figure-8 conversational stroll with zero discontinuous jumps
+        val walkX = sin(walkPhaseSec * 0.55f) * 0.22f * walkBlend
+        val walkZ = sin(walkPhaseSec * 1.10f) * 0.12f * walkBlend
+        val breathY = sin(ambientPhaseSec * 1.75f) * 0.006f
+
+        // Ground-truth physical human avatar position (100% noise-free, silky smooth)
+        val baseX = curX + walkX
         val baseY = 0.02f + breathY
-        val baseZ = depthPreset.zMeters + walkZ
+        val baseZ = curZ + walkZ
+        val cleanAvatarPos = Vector3(baseX, baseY, baseZ)
 
-        val raw = Vector3(baseX + jitterX, baseY + jitterY, baseZ + jitterZ)
-        val (filtered, _, _) = smoother.filter(raw, smoothingEnabled)
+        // Synthetic stereo-depth sensor micro-jitter (~10-18mm) on the raw sensor stream only
+        val jitterX = sin(ambientPhaseSec * 19.3f) * 0.008f
+        val jitterY = cos(ambientPhaseSec * 23.7f) * 0.006f
+        val jitterZ = sin(ambientPhaseSec * 29.1f + PI.toFloat() / 3f) * 0.014f
+
+        val rawSensorPos = Vector3(baseX + jitterX, baseY + jitterY, baseZ + jitterZ)
+        val (sensorFiltered, _, _) = rawSensorSmoother.filter(rawSensorPos, smoothingEnabled, dt)
+        val (cleanBubbleFollow, _, _) = bubbleFollowSmoother.filter(cleanAvatarPos, enabled = true, dtSec = dt)
 
         val rawJitterMm = sqrt(jitterX * jitterX + jitterY * jitterY + jitterZ * jitterZ) * 1000f
-        val smoothErrX = filtered.x - baseX
-        val smoothErrY = filtered.y - baseY
-        val smoothErrZ = filtered.z - baseZ
+        val smoothErrX = sensorFiltered.x - baseX
+        val smoothErrY = sensorFiltered.y - baseY
+        val smoothErrZ = sensorFiltered.z - baseZ
         val smoothedJitterMm = if (smoothingEnabled) {
             (sqrt(smoothErrX * smoothErrX + smoothErrY * smoothErrY + smoothErrZ * smoothErrZ) * 1000f)
                 .coerceAtMost(rawJitterMm * 0.28f)
@@ -101,11 +125,16 @@ class SpeakerMotionSimulator {
             rawJitterMm
         }
 
+        // When smoothing is enabled, drive the floating bubble from clean damped follow so it never wobbles;
+        // when smoothing is toggled off in Console, expose raw stereo-depth micro-jitter on the bubble.
+        val effectiveBubbleBase = if (smoothingEnabled) cleanBubbleFollow else rawSensorPos
+
         // Place bubble beside the human speaker's head so it never overlaps the face
         val bubbleSideX = 0.44f
         return SpeakerSpatialPose(
-            rawPosition = raw,
-            smoothedPosition = filtered,
+            rawPosition = rawSensorPos,
+            smoothedPosition = effectiveBubbleBase,
+            avatarPosition = cleanAvatarPos,
             headOffsetY = 1.54f,
             bubbleOffsetX = bubbleSideX,
             bubbleOffsetY = 1.56f,
