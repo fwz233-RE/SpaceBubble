@@ -12,8 +12,8 @@ android {
         applicationId = "com.psp.spacebubble"
         minSdk = 35
         targetSdk = 35
-        versionCode = 1
-        versionName = "V1.0.0"
+        versionCode = 2
+        versionName = "V1.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters.add("arm64-v8a") }

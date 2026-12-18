@@ -22,6 +22,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,8 +53,9 @@ import com.psp.spacebubble.state.DeepSeekAsrSource
 import com.psp.spacebubble.state.DepthPreset
 import com.psp.spacebubble.state.OfflineNmtTier
 import com.psp.spacebubble.state.SpaceBubbleStore
-import com.psp.spacebubble.state.SpeakerId
+import com.psp.spacebubble.state.TranslationEngine
 import com.psp.spacebubble.translation.LocalLlamaTranslator
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 const val CONSOLE_WINDOW_ID = "TranscriptConsole"
@@ -66,6 +71,9 @@ fun TranscriptConsoleWindow() {
     val context = LocalContext.current
     val state by SpaceBubbleStore.state.collectAsState()
     val navigator = LocalSpatialNavigator.current
+    val scope = rememberCoroutineScope()
+    var isFetchingTrial by remember { mutableStateOf(false) }
+    var trialFeedback by remember { mutableStateOf("") }
     val tokens = GoogleSpatialTheme.forSpeaker(state.activeSpeaker)
     val pillShape = RoundedCornerShape(999.dp)
 
@@ -207,6 +215,82 @@ fun TranscriptConsoleWindow() {
 
                     val dsReady = state.apiSettings.deepSeekApiKey.isNotBlank()
                     val dbReady = state.apiSettings.doubaoApiKey.isNotBlank()
+                    val bothTrialReady = dsReady && dbReady
+
+                    // One-tap Contest Evaluation API Key Auto-Fill Banner
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(tokens.surfaceContainer)
+                            .border(1.dp, tokens.glassRim, RoundedCornerShape(18.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (bothTrialReady) "比赛测试 API 通道 · 已就绪" else "比赛评审测试通道",
+                                style = PicoTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (bothTrialReady) tokens.liveGreen else tokens.primary,
+                            )
+                            Button(
+                                onClick = {
+                                    if (!isFetchingTrial) {
+                                        isFetchingTrial = true
+                                        trialFeedback = "正在获取比赛测试 API Key…"
+                                        scope.launch {
+                                            val res = ApiConfigStore.fetchContestTrialConfig(
+                                                context = context,
+                                                current = SpaceBubbleStore.state.value.apiSettings,
+                                            )
+                                            isFetchingTrial = false
+                                            res.onSuccess { filled ->
+                                                SpaceBubbleStore.updateApiSettings { filled.settings }
+                                                if (SpaceBubbleStore.state.value.engine == TranslationEngine.OFFLINE_EDGE) {
+                                                    SpaceBubbleStore.selectEngine(TranslationEngine.DOUBAO_CLOUD)
+                                                }
+                                                SpaceBubbleStore.updateStatusBanner(filled.bannerMessage)
+                                                trialFeedback = "已自动填入两个测试 API Key，可直接正常使用云端实时同传"
+                                            }.onFailure {
+                                                trialFeedback = "拉取失败，请确认头显已联网后重试"
+                                                SpaceBubbleStore.updateStatusBanner("获取测试 API Key 失败，请检查网络连接")
+                                            }
+                                        }
+                                    }
+                                },
+                                size = ButtonDefaults.Small,
+                                shape = pillShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (bothTrialReady) tokens.secondaryContainer else tokens.primaryContainer,
+                                    contentColor = if (bothTrialReady) tokens.onSecondaryContainer else tokens.onPrimaryContainer,
+                                ),
+                            ) {
+                                Text(
+                                    when {
+                                        isFetchingTrial -> "填入中…"
+                                        bothTrialReady -> "重新填入测试 Key"
+                                        else -> "填入测试 API Key"
+                                    }
+                                )
+                            }
+                        }
+                        Text(
+                            text = if (trialFeedback.isNotEmpty()) {
+                                trialFeedback
+                            } else if (bothTrialReady) {
+                                "本作品提供大赛评审专用测试 API，双通道密钥均已配置，点击底部「实时同传」即可正常使用。"
+                            } else {
+                                "本作品提供大赛评审专用测试 API，点击上方按钮即可自动填入 DeepSeek 与豆包密钥并正常使用。"
+                            },
+                            style = PicoTheme.typography.labelSmall,
+                            color = tokens.onSurfaceVariant,
+                        )
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = "DeepSeek (${state.apiSettings.deepSeekModel} 无思考) · ${if (dsReady) "已就绪" else "未配置"}",
@@ -440,49 +524,21 @@ fun TranscriptConsoleWindow() {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("走动", style = PicoTheme.typography.labelMedium, color = tokens.onSurfaceVariant)
-                            Switch(
-                                checked = state.isWalking,
-                                onCheckedChange = { SpaceBubbleStore.toggleWalking() },
-                                colors = SwitchDefaults.switchColors(
-                                    checkedTrackColor = tokens.primary,
-                                    checkedThumbColor = tokens.onPrimary,
-                                    uncheckedTrackColor = tokens.surfaceContainerHigh,
-                                    uncheckedThumbColor = tokens.onSurfaceVariant,
-                                ),
-                            )
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("防抖", style = PicoTheme.typography.labelMedium, color = tokens.onSurfaceVariant)
-                            Switch(
-                                checked = state.smoothingEnabled,
-                                onCheckedChange = { SpaceBubbleStore.toggleSmoothing() },
-                                colors = SwitchDefaults.switchColors(
-                                    checkedTrackColor = tokens.primary,
-                                    checkedThumbColor = tokens.onPrimary,
-                                    uncheckedTrackColor = tokens.surfaceContainerHigh,
-                                    uncheckedThumbColor = tokens.onSurfaceVariant,
-                                ),
-                            )
-                        }
-                        Button(
-                            onClick = { SpaceBubbleStore.switchSpeaker() },
-                            size = ButtonDefaults.Small,
-                            shape = pillShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = tokens.secondaryContainer,
-                                contentColor = tokens.onSecondaryContainer,
+                        Text(
+                            text = "3D 空间坐标低通防抖滤波",
+                            style = PicoTheme.typography.labelMedium,
+                            color = tokens.onSurfaceVariant,
+                        )
+                        Switch(
+                            checked = state.smoothingEnabled,
+                            onCheckedChange = { SpaceBubbleStore.toggleSmoothing() },
+                            colors = SwitchDefaults.switchColors(
+                                checkedTrackColor = tokens.primary,
+                                checkedThumbColor = tokens.onPrimary,
+                                uncheckedTrackColor = tokens.surfaceContainerHigh,
+                                uncheckedThumbColor = tokens.onSurfaceVariant,
                             ),
-                        ) {
-                            Text(if (state.activeSpeaker == SpeakerId.ALEX_EN) "切林悦" else "切Alex")
-                        }
+                        )
                     }
                 }
             }
