@@ -20,7 +20,7 @@ fun mainApp(scope: SpatialAppScope) =
 
         WindowContainer(
             id = CONSOLE_WINDOW_ID,
-            defaultSize = WindowContainerSize(width = 940.dp, height = 650.dp),
+            defaultSize = WindowContainerSize(width = 960.dp, height = 710.dp),
         ) {
             PicoTheme {
                 TranscriptConsoleWindow()

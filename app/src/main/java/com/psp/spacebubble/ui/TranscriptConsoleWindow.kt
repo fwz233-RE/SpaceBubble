@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -45,8 +47,10 @@ import com.psp.spacebubble.state.ApiConfigStore
 import com.psp.spacebubble.state.BubbleMessage
 import com.psp.spacebubble.state.DeepSeekAsrSource
 import com.psp.spacebubble.state.DepthPreset
+import com.psp.spacebubble.state.OfflineNmtTier
 import com.psp.spacebubble.state.SpaceBubbleStore
 import com.psp.spacebubble.state.SpeakerId
+import com.psp.spacebubble.translation.LocalLlamaTranslator
 import java.util.Locale
 
 const val CONSOLE_WINDOW_ID = "TranscriptConsole"
@@ -176,14 +180,15 @@ fun TranscriptConsoleWindow() {
                 }
             }
 
-            // RIGHT PANE: Cloud API Keys + 3D Spatial Tracking Controls
+            // RIGHT PANE: Cloud API Keys + On-Device llama.cpp GGUF + 3D Spatial Tracking Controls
             Column(
                 modifier = Modifier
-                    .width(340.dp)
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                    .width(356.dp)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // Card A: Cloud API Keys + DeepSeek ASR Source Toggle (masked, local SharedPreferences only)
+                // Card A: Cloud API Keys + DeepSeek ASR Source + Offline llama.cpp Dual-Tier NMT
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -194,7 +199,7 @@ fun TranscriptConsoleWindow() {
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "云端模型与 ASR 配置",
+                        text = "端云模型与 ASR 配置",
                         style = PicoTheme.typography.titleSmall.copy(fontSize = 16.sp),
                         fontWeight = FontWeight.SemiBold,
                         color = tokens.onSurface,
@@ -288,18 +293,73 @@ fun TranscriptConsoleWindow() {
                             ),
                         )
                     }
+
+                    // Dual-tier On-Device Offline Neural Translation (llama.cpp GGUF: 0.5B Fast vs Bilibili Index-2B)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val activeTier = state.apiSettings.offlineNmtTier
+                        val tierInstalled = activeTier in state.offlineNmtInstalledTiers
+                        val isDownloading = state.offlineNmtDownloadingTier != null
+                        Text(
+                            text = "端侧神经翻译 · ${state.offlineNmtStatusNote}",
+                            style = PicoTheme.typography.labelSmall,
+                            color = if (tierInstalled) tokens.liveGreen else tokens.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OfflineNmtTier.entries.forEach { tier ->
+                                val selected = activeTier == tier
+                                val installed = tier in state.offlineNmtInstalledTiers
+                                val chipText = if (installed) "${tier.shortLabel} ✓" else tier.shortLabel
+                                ButtonChip(
+                                    label = { Text(chipText) },
+                                    onClick = {
+                                        SpaceBubbleStore.selectOfflineNmtTier(tier)
+                                        ApiConfigStore.save(
+                                            context,
+                                            state.apiSettings.copy(offlineNmtTier = tier),
+                                        )
+                                        LocalLlamaTranslator.refreshInstalledStatus(context)
+                                        LocalLlamaTranslator.prewarmAsync(context, tier)
+                                    },
+                                    colors = ChipsDefaults.chipColors(
+                                        backgroundColor = if (selected) tokens.primaryContainer else tokens.surfaceContainer,
+                                        contentColor = if (selected) tokens.onPrimaryContainer else tokens.onSurfaceVariant,
+                                    ),
+                                )
+                            }
+                            if (isDownloading) {
+                                ButtonChip(
+                                    label = { Text("取消 ${state.offlineNmtDownloadPercent}%") },
+                                    onClick = { LocalLlamaTranslator.cancelDownload(context) },
+                                    colors = ChipsDefaults.chipColors(
+                                        backgroundColor = tokens.recordingContainer,
+                                        contentColor = tokens.onRecordingContainer,
+                                    ),
+                                )
+                            } else if (!tierInstalled) {
+                                ButtonChip(
+                                    label = { Text("魔搭下载") },
+                                    onClick = { LocalLlamaTranslator.startDownload(context, activeTier) },
+                                    colors = ChipsDefaults.chipColors(
+                                        backgroundColor = tokens.secondaryContainer,
+                                        contentColor = tokens.onSecondaryContainer,
+                                    ),
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Card B: 3D Tracking & Simulator Controls (neatly tucked away from main AR FOV)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f)
                         .clip(RoundedCornerShape(26.dp))
                         .background(tokens.surfaceContainerLow)
                         .border(1.dp, tokens.glassRim, RoundedCornerShape(26.dp))
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.SpaceBetween,
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(

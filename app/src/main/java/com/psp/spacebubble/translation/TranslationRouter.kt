@@ -3,6 +3,7 @@ package com.psp.spacebubble.translation
 import android.os.SystemClock
 import android.util.Log
 import com.psp.spacebubble.state.ApiSettings
+import com.psp.spacebubble.state.OfflineNmtTier
 import com.psp.spacebubble.state.TranslationEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -43,13 +44,14 @@ object TranslationRouter {
         }
 
         return@withContext when (engine) {
-            TranslationEngine.OFFLINE_EDGE -> translateOffline(clean, sourceLang)
+            TranslationEngine.OFFLINE_EDGE ->
+                translateOfflineNeuralOrFallback(clean, sourceLang, settings.offlineNmtTier, onStreamDelta)
 
             TranslationEngine.DEEPSEEK_CLOUD -> {
                 val key = settings.deepSeekApiKey.trim()
                 if (key.isEmpty()) {
-                    val fallback = translateOffline(clean, sourceLang)
-                    fallback.copy(engineUsedLabel = "端侧兜底 (未填 DeepSeek Key)")
+                    val fallback = translateOfflineNeuralOrFallback(clean, sourceLang, settings.offlineNmtTier, onStreamDelta)
+                    fallback.copy(engineUsedLabel = "${fallback.engineUsedLabel} (未填 DeepSeek Key)")
                 } else {
                     streamOpenAiCompatible(
                         url = settings.deepSeekBaseUrl,
@@ -57,6 +59,7 @@ object TranslationRouter {
                         model = settings.deepSeekModel,
                         text = clean,
                         sourceLang = sourceLang,
+                        preferredOfflineTier = settings.offlineNmtTier,
                         engineTag = "DeepSeek 云端",
                         onStreamDelta = onStreamDelta,
                     )
@@ -66,8 +69,8 @@ object TranslationRouter {
             TranslationEngine.DOUBAO_CLOUD -> {
                 val key = settings.doubaoApiKey.trim()
                 if (key.isEmpty()) {
-                    val fallback = translateOffline(clean, sourceLang)
-                    fallback.copy(engineUsedLabel = "端侧兜底 (未填豆包 Key)")
+                    val fallback = translateOfflineNeuralOrFallback(clean, sourceLang, settings.offlineNmtTier, onStreamDelta)
+                    fallback.copy(engineUsedLabel = "${fallback.engineUsedLabel} (未填豆包 Key)")
                 } else {
                     streamOpenAiCompatible(
                         url = settings.doubaoBaseUrl,
@@ -75,6 +78,7 @@ object TranslationRouter {
                         model = settings.doubaoModel,
                         text = clean,
                         sourceLang = sourceLang,
+                        preferredOfflineTier = settings.offlineNmtTier,
                         engineTag = "豆包云端",
                         onStreamDelta = onStreamDelta,
                     )
@@ -83,12 +87,33 @@ object TranslationRouter {
         }
     }
 
-    private fun streamOpenAiCompatible(
+    private suspend fun translateOfflineNeuralOrFallback(
+        text: String,
+        sourceLang: String,
+        preferredTier: OfflineNmtTier,
+        onStreamDelta: (String, Long) -> Unit,
+    ): TranslationOutcome {
+        if (LocalLlamaTranslator.hasAnyInstalledModel()) {
+            val neural = LocalLlamaTranslator.translateStreaming(
+                text = text,
+                sourceLang = sourceLang,
+                preferredTier = preferredTier,
+                onStreamDelta = onStreamDelta,
+            )
+            if (neural != null && neural.translatedText.isNotBlank()) {
+                return neural
+            }
+        }
+        return translateOffline(text, sourceLang)
+    }
+
+    private suspend fun streamOpenAiCompatible(
         url: String,
         apiKey: String,
         model: String,
         text: String,
         sourceLang: String,
+        preferredOfflineTier: OfflineNmtTier,
         engineTag: String,
         onStreamDelta: (String, Long) -> Unit,
     ): TranslationOutcome {
@@ -143,7 +168,7 @@ object TranslationRouter {
             if (code !in 200..299) {
                 val errBody = conn.errorStream?.bufferedReader()?.readText()?.take(120).orEmpty()
                 Log.w(TAG, "$engineTag HTTP $code: $errBody")
-                val fallback = translateOffline(text, sourceLang)
+                val fallback = translateOfflineNeuralOrFallback(text, sourceLang, preferredOfflineTier, onStreamDelta)
                 return fallback.copy(engineUsedLabel = "端侧兜底 ($engineTag HTTP $code)")
             }
 
@@ -183,7 +208,7 @@ object TranslationRouter {
             )
         } catch (e: Exception) {
             Log.e(TAG, "$engineTag stream failed: ${e.message}", e)
-            val fallback = translateOffline(text, sourceLang)
+            val fallback = translateOfflineNeuralOrFallback(text, sourceLang, preferredOfflineTier, onStreamDelta)
             fallback.copy(engineUsedLabel = "端侧兜底 (离线/${e.javaClass.simpleName})")
         }
     }

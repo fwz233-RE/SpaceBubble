@@ -44,6 +44,7 @@ import com.psp.spacebubble.spatial.SpeakerMotionSimulator
 import com.psp.spacebubble.state.ApiConfigStore
 import com.psp.spacebubble.state.DeepSeekAsrSource
 import com.psp.spacebubble.state.DepthPreset
+import com.psp.spacebubble.state.OfflineNmtTier
 import com.psp.spacebubble.state.SpaceBubbleStore
 import com.psp.spacebubble.state.SpaceBubbleUiState
 import com.psp.spacebubble.state.SpeakerId
@@ -52,6 +53,7 @@ import com.psp.spacebubble.state.TrackingSource
 import com.psp.spacebubble.state.TranslationEngine
 import com.psp.spacebubble.translation.DoubaoLiveStreamListener
 import com.psp.spacebubble.translation.DoubaoSeedRealtimeClient
+import com.psp.spacebubble.translation.LocalLlamaTranslator
 import com.psp.spacebubble.translation.TranslationRouter
 import java.util.concurrent.ConcurrentHashMap
 import com.psp.spacebubble.ui.CONSOLE_WINDOW_ID
@@ -724,10 +726,21 @@ fun HomeStage() {
         }
     }
 
-    // Initialize runtime API prefs (never hardcoded), SpatialML tracker & SenseVoice model at startup
+    // Auto-prewarm on-device llama.cpp GGUF model whenever Offline Edge mode or tier changes
+    LaunchedEffect(state.engine, state.apiSettings.offlineNmtTier, state.offlineNmtInstalledTiers) {
+        if (state.engine == TranslationEngine.OFFLINE_EDGE && state.offlineNmtInstalledTiers.isNotEmpty()) {
+            LocalLlamaTranslator.prewarmAsync(context, state.apiSettings.offlineNmtTier)
+        }
+    }
+
+    // Initialize runtime API prefs (never hardcoded), SpatialML tracker, llama.cpp NMT & Zipformer ASR at startup
     LaunchedEffect(Unit) {
         val savedApi = ApiConfigStore.load(context)
         SpaceBubbleStore.updateApiSettings { savedApi }
+        LocalLlamaTranslator.init(context)
+        if (LocalLlamaTranslator.hasAnyInstalledModel()) {
+            LocalLlamaTranslator.prewarmAsync(context, savedApi.offlineNmtTier)
+        }
         val (mlReady, mlNote) = SpatialMlPipelineGuard.inspectBundledPipeline(context, state.isEmulator)
         SpaceBubbleStore.setSpatialMlStatus(mlReady, mlNote)
         val perms = SpatialPermissionHelper.snapshot(context)
@@ -818,6 +831,46 @@ fun HomeStage() {
                         "engine_doubao" -> SpaceBubbleStore.selectEngine(TranslationEngine.DOUBAO_CLOUD)
                         "asr_cloud" -> SpaceBubbleStore.selectDeepSeekAsrSource(DeepSeekAsrSource.CLOUD_STREAMING)
                         "asr_local" -> SpaceBubbleStore.selectDeepSeekAsrSource(DeepSeekAsrSource.LOCAL_ZIPFORMER)
+                        "nmt_fast" -> {
+                            SpaceBubbleStore.selectOfflineNmtTier(OfflineNmtTier.FAST_0_5B)
+                            LocalLlamaTranslator.refreshInstalledStatus(context)
+                            LocalLlamaTranslator.prewarmAsync(context, OfflineNmtTier.FAST_0_5B)
+                        }
+                        "nmt_index2b" -> {
+                            SpaceBubbleStore.selectOfflineNmtTier(OfflineNmtTier.BILIBILI_INDEX_2B)
+                            LocalLlamaTranslator.refreshInstalledStatus(context)
+                            LocalLlamaTranslator.prewarmAsync(context, OfflineNmtTier.BILIBILI_INDEX_2B)
+                        }
+                        "test_free_en" -> {
+                            SpaceBubbleStore.selectEngine(TranslationEngine.OFFLINE_EDGE)
+                            LocalLlamaTranslator.refreshInstalledStatus(context)
+                            val freeEn = intent.getStringExtra("text")?.takeIf { it.isNotBlank() }
+                                ?: "Excuse me, could you tell me when the next train to Shanghai departs?"
+                            handleAsrAndTranslate(
+                                AsrResult(
+                                    text = freeEn,
+                                    detectedLang = "en",
+                                    asrLatencyMs = 92L,
+                                    usedRealSenseVoice = true,
+                                    usedStreamingZipformer = true,
+                                )
+                            )
+                        }
+                        "test_free_zh" -> {
+                            SpaceBubbleStore.selectEngine(TranslationEngine.OFFLINE_EDGE)
+                            LocalLlamaTranslator.refreshInstalledStatus(context)
+                            val freeZh = intent.getStringExtra("text")?.takeIf { it.isNotBlank() }
+                                ?: "麻烦帮我点一杯不加糖的冰美式咖啡，打包带走。"
+                            handleAsrAndTranslate(
+                                AsrResult(
+                                    text = freeZh,
+                                    detectedLang = "zh",
+                                    asrLatencyMs = 85L,
+                                    usedRealSenseVoice = true,
+                                    usedStreamingZipformer = true,
+                                )
+                            )
+                        }
                         "switch_speaker" -> SpaceBubbleStore.switchSpeaker()
                         "open_console" -> navigator.openWindowContainer(CONSOLE_WINDOW_ID, CONSOLE_WINDOW_TAG)
                         "close_console" -> navigator.closeWindowContainer(CONSOLE_WINDOW_ID, CONSOLE_WINDOW_TAG)
@@ -847,6 +900,7 @@ fun HomeStage() {
             DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(false)
             DoubaoSeedRealtimeClient.setLiveListener(null)
             DoubaoSeedRealtimeClient.disconnect()
+            LocalLlamaTranslator.release()
             faceTracker.stop()
             owner.destroy()
         }

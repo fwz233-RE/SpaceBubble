@@ -18,6 +18,7 @@ import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import com.psp.spacebubble.state.detectEmulator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -462,21 +463,9 @@ object SenseVoiceAsrEngine {
                 AudioFormat.ENCODING_PCM_16BIT,
             ).coerceAtLeast(SAMPLE_RATE / 2)
 
-            val recorder = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2,
-                )
-            } catch (e: Exception) {
-                onStatus("麦克风初始化失败：${e.message}")
-                return@launch
-            }
-
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                recorder.release()
+            val isEmu = detectEmulator()
+            val (recorder, micSourceLabel) = openPreferredAudioRecord(isEmulator = isEmu, minBuf = minBuf)
+            if (recorder == null) {
                 onStatus("当前环境未检测到可用麦克风硬件")
                 return@launch
             }
@@ -486,6 +475,8 @@ object SenseVoiceAsrEngine {
                 runStreamingZipformerMicLoop(
                     recorder = recorder,
                     rec = online,
+                    isFarFieldHeadset = !isEmu,
+                    micSourceLabel = micSourceLabel,
                     onStatus = onStatus,
                     onPartial = onPartial,
                     onUtterance = onUtterance,
@@ -562,6 +553,8 @@ object SenseVoiceAsrEngine {
     private suspend fun runStreamingZipformerMicLoop(
         recorder: AudioRecord,
         rec: OnlineRecognizer,
+        isFarFieldHeadset: Boolean,
+        micSourceLabel: String,
         onStatus: (String) -> Unit,
         onPartial: ((partialText: String, detectedLang: String) -> Unit)?,
         onUtterance: suspend (AsrResult) -> Unit,
@@ -574,12 +567,15 @@ object SenseVoiceAsrEngine {
 
         try {
             recorder.startRecording()
-            onStatus("Zipformer 端侧流式收音中（边说边出字，中英双语）…")
+            onStatus("Zipformer 端侧流式收音中（$micSourceLabel · 边说边出字）…")
 
             while (kotlinx.coroutines.currentCoroutineContext().let { micJob?.isActive == true }) {
                 val read = recorder.read(chunk, 0, chunk.size)
                 if (read <= 0) continue
 
+                if (isFarFieldHeadset) {
+                    applyFarFieldGentleGain(chunk, read)
+                }
                 val slice = if (read == floats.size) floats else FloatArray(read)
                 for (i in 0 until read) {
                     slice[i] = chunk[i] / 32768f
@@ -659,21 +655,9 @@ object SenseVoiceAsrEngine {
                 AudioFormat.ENCODING_PCM_16BIT,
             ).coerceAtLeast(SAMPLE_RATE / 2)
 
-            val recorder = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2,
-                )
-            } catch (e: Exception) {
-                onStatus("麦克风初始化失败：${e.message}")
-                return@launch
-            }
-
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                recorder.release()
+            val isEmu = detectEmulator()
+            val (recorder, micSourceLabel) = openPreferredAudioRecord(isEmulator = isEmu, minBuf = minBuf)
+            if (recorder == null) {
                 onStatus("当前环境未检测到可用麦克风硬件")
                 return@launch
             }
@@ -683,10 +667,13 @@ object SenseVoiceAsrEngine {
 
             try {
                 recorder.startRecording()
-                onStatus("豆包全双工长连接实时同传中（100ms 直推流，边说边译）…")
+                onStatus("全双工长连接实时同传中（$micSourceLabel · 100ms 直推流）…")
                 while (isActive) {
                     val read = recorder.read(chunkShorts, 0, chunkShorts.size)
                     if (read <= 0) continue
+                    if (!isEmu) {
+                        applyFarFieldGentleGain(chunkShorts, read)
+                    }
                     byteBuf.clear()
                     for (i in 0 until read) {
                         byteBuf.putShort(chunkShorts[i])
@@ -701,6 +688,72 @@ object SenseVoiceAsrEngine {
                 } catch (_: Exception) {
                 }
                 recorder.release()
+            }
+        }
+    }
+
+    /**
+     * Selects the outward camera-aligned 4-mic array channel (`AudioSource.CAMCORDER`) on physical
+     * PICO headsets so far-field speakers standing 1.5-2.5m in front of the user are NOT suppressed
+     * as background noise by near-field VoIP DSP. Gracefully falls back to `UNPROCESSED` / `MIC`.
+     */
+    @SuppressLint("MissingPermission")
+    private fun openPreferredAudioRecord(isEmulator: Boolean, minBuf: Int): Pair<AudioRecord?, String> {
+        val candidates = if (isEmulator) {
+            listOf(
+                MediaRecorder.AudioSource.MIC to "模拟器宿主麦克风",
+                MediaRecorder.AudioSource.CAMCORDER to "向外远场拾音",
+            )
+        } else {
+            listOf(
+                MediaRecorder.AudioSource.CAMCORDER to "向外远场阵列",
+                MediaRecorder.AudioSource.UNPROCESSED to "原始全向阵列",
+                MediaRecorder.AudioSource.MIC to "标准麦克风",
+            )
+        }
+        for ((source, label) in candidates) {
+            var rec: AudioRecord? = null
+            try {
+                rec = AudioRecord(
+                    source,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2,
+                )
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    Log.i(TAG, "Opened AudioRecord with source=$source ($label), isEmulator=$isEmulator")
+                    return rec to label
+                }
+                rec.release()
+            } catch (e: Exception) {
+                Log.w(TAG, "AudioSource $source ($label) unavailable: ${e.message}")
+                try {
+                    rec?.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return null to "无可用麦克风"
+    }
+
+    /**
+     * Soft far-field automatic gain boost for outward headset array capture (1.5-2.5m conversational
+     * distance) so quiet far-field speech stays crisp without clipping close speakers.
+     */
+    private fun applyFarFieldGentleGain(samples: ShortArray, count: Int) {
+        if (count <= 0) return
+        var sumSq = 0.0
+        for (i in 0 until count) {
+            val norm = samples[i] / 32768.0
+            sumSq += norm * norm
+        }
+        val rms = sqrt(sumSq / count)
+        if (rms in 0.0035..0.075) {
+            val gain = 1.55f
+            for (i in 0 until count) {
+                val boosted = (samples[i] * gain).toInt().coerceIn(-32767, 32767)
+                samples[i] = boosted.toShort()
             }
         }
     }

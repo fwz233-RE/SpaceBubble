@@ -42,10 +42,24 @@ android {
     androidResources {
         noCompress += listOf("wav", "tflite", "onnx", "usdz", "bundle", "json", "gltf", "glb")
     }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += setOf(
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/DEPENDENCIES",
+                "META-INF/INDEX.LIST",
+            )
+        }
+    }
 }
 
 dependencies {
     implementation(files("libs/sherpa-onnx-2.0.4.aar"))
+    implementation("net.ladenthin:llama-android:6.0.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation(libs.spatial.ml.securemr)
     implementation(libs.spatial.ml.readback)

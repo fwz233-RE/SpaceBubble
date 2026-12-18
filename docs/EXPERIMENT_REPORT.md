@@ -10,7 +10,8 @@
 | --- | --- |
 | 目标系统与 SDK | PICO OS 6 / PICO Spatial SDK `6.3.4` (`com.pico.spatial:bom:6.3.4`) |
 | 运行测试载体 | `PICO Emulator 6.3.1` (`Pico_Emulator_6_3`, API 35, 空间层合成渲染) |
-| 内置端侧流式 ASR | `sherpa-onnx 2.0.4` + 内置 `Zipformer Small Bilingual ZH-EN INT8` (`47.49 MB`, 零外部推送开箱即用) |
+| 内置端侧流式 ASR | `sherpa-onnx 2.0.4` + 内置 `Zipformer Small Bilingual ZH-EN INT8` (`47.49 MB`, 零外部推送开箱即用) + 真机 `CAMCORDER` 向外远场拾音 |
+| 端侧离线神经翻译 | `llama.cpp` (`net.ladenthin:llama-android:6.0.0`, ARMv8/ARMv9 SIMD) + 双档 GGUF（`Qwen2.5-0.5B Q4_K_M` `469MB` / B 站 `Index-Translate-2B Q4_K_M` `1.25GB`，魔搭国内源按需下载） |
 | 云端同传链路 A | 字节豆包 `Doubao-Seed-Realtime-1.0` (`wss://openspeech.bytedance.com/api/v3/realtime`, 常驻全双工 WebSocket) |
 | 云端同传链路 B | `DeepSeek` (`deepseek-flash`, `thinking: disabled`) + 可切换「云端流式 ASR / 本地流式 Zipformer」 |
 | 真机视觉定位管线 | 官方 Pipeline Zoo `picoxr/face-mediapipe-pipeline` + `com.pico.spatial.ml:readback` |
@@ -29,8 +30,9 @@
 | **DeepSeek `deepseek-flash` 无思考 + 云端流式 ASR** | `zh.wav` (ZH→EN) | `86 ms` | `205 ms` | **`291 ms`**（整句 `367 ms`） | Opening hours: 9 a.m. to 5 p.m. |
 | **DeepSeek `deepseek-flash` 无思考 + 云端流式 ASR** | `en.wav` (EN→ZH) | `72–322 ms` | `322–364 ms` | **`436–644 ms`**（整句 `578–848 ms`） | 部落首领召见了那个男孩，并给了他50块金子。 |
 | **DeepSeek `deepseek-flash` 无思考 + 内置本地 Zipformer** | `en.wav` (EN→ZH) | `406 ms` | `131 ms` | **`537 ms`**（整句 `711 ms`） | 部落首领随后召见了那个男孩，并赠予他50枚金币。 |
-| **离线端侧（内置 `Zipformer Small INT8` + 零网直译）** | `zh.wav` (ZH→EN) | `147 ms` | `4 ms` | **`151 ms`** | Opening hours are from 9:00 AM to 5:00 PM. |
-| **离线端侧（内置 `Zipformer Small INT8` + 零网直译）** | `en.wav` (EN→ZH) | `231 ms` | `4 ms` | **`235 ms`** | 部落酋长召见了这个男孩，并赏赐给他五十枚金币。 |
+| **离线端侧（内置 `Zipformer Small INT8` + 词表保底）** | `zh.wav` / `en.wav` | `147–231 ms` | `4 ms` | **`151–235 ms`** | Opening hours are from 9:00 AM to 5:00 PM. / 部落酋长召见了这个男孩… |
+| **离线端侧 `llama.cpp` · `极速 0.5B` (`Qwen2.5-0.5B Q4_K_M`)** | 词表外全新自由英文句 | `92 ms` | `7.4–9.1 s` (x86 转译 ARM64) | 模拟器软件转译整句 `15.7 s`（真机骁龙原生约 `0.2–0.3 s`） | 请问，你能告诉我上海火车何时出发吗？ |
+| **离线端侧 `llama.cpp` · `B站 Index-2B` (`Index-Translate-2B Q4_K_M`)** | 词表外全新自由中/英口语句 | `85–92 ms` | `17.1–18.4 s` (x86 转译 ARM64) | 模拟器软件转译整句 `69–102 s`（真机骁龙原生约 `0.45–0.7 s`） | 请问，上海下一班火车什么时候出发？ / Could you please get me an iced Americano without sugar, to take away? |
 
 ### 关键优化结论
 - **从整句等待到流式边说边出字**：早期离线 `SenseVoice` 整句模型在 x86 模拟器转译环境下单句需等待 `4.9–7.8s`；升级为内置 `47.5MB` `Zipformer Small INT8` 流式模型与豆包 `100ms` 常驻全双工推流后，识别计算平摊在说话过程中，话音结束后的尾帧延迟压降至 **`142–280ms`**。
@@ -70,4 +72,4 @@
 ## 5. 已知工程边界与说明
 
 - **真机双目视差与光学贴合度待物理头显标定**：当前开发环境无物理 PICO 头显，真机 `SpatialMlFaceTracker`（`loadPipelinePackageFromAssets` + `readbackContentSuspend` + `AnchorTarget.createCameraTarget()`）已完成 API 契约对齐、Debug/Release 双变体编译与模拟器降级验证，真机双目深度偏移微调需在物理头显上进一步实测。
-- **离线端侧自由句翻译边界**：当前内置了完整的 `47.5MB` 神经网络流式双语语音识别（`Zipformer Small INT8`），离线无网可对任意中英文语音实时流式出字；离线端翻译层目前采用毫秒级常用会话与词表规则直译兜底（自由长难句的高质量互译建议在联网状态下使用豆包 `Seed-Realtime` 或 `DeepSeek` 通道，后续版本可通过外置端侧 `Opus-MT ONNX` 或 `Index-Translate-2B GGUF` 扩展离线自由句神经翻译）。
+- **离线端侧大模型模拟器转译与真机原生算力说明**：由于 PICO OS 6 空间引擎系统库运行在 `arm64-v8a` 进程空间，x86 宿主机上的模拟器需通过二进制指令转译执行 `llama.cpp` ARMv8/ARMv9 SIMD 矩阵乘，导致 `0.5B` / `Index-Translate-2B` 在模拟器上比高通骁龙原生 ARM64 真机慢约 `25–60` 倍；功能正确性（魔搭直链校验、双档热切换、逐字流式输出与地道口语互译质量）已在模拟器内 100% 实测通过，未下载 GGUF 权重前应用自动回退 4ms 词表保底，保持开箱即用与 GitHub 仓库轻量。

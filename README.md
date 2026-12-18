@@ -15,7 +15,8 @@
 ### 2. 端云三通道中英实时互译（内置离线流式 + 双云端亚秒级同传）
 - **豆包 `Seed-Realtime 1.0` 常驻全双工同传**：直连 `wss://openspeech.bytedance.com/api/v3/realtime` 常驻热连接（自动空闲保活刷新），麦克风以 `100ms` 原始 `16kHz PCM16` 零等待持续推流，说话过程中实时滚动显示原文，话音刚落 **`142–280ms`** 定稿输出译文，并即时发送 `response.cancel` 抑制冗余语音播报。
 - **DeepSeek（`deepseek-flash` 无思考极速模式 + 双 ASR 源切换）**：显式关闭思考链（`thinking: {"type":"disabled"}`），支持在控制台一键切换 **「云端流式 ASR」**（默认，端到端首字上屏 **`291–644ms`**）与 **「本地流式 Zipformer」**（端到端首字上屏 **`537ms`**，断网或未配豆包 Key 时自动无缝回退）。
-- **离线端侧（装包即用、零网络依赖）**：APK 内置 **`47.5MB` `sherpa-onnx` `Zipformer Small INT8` 中英双语流式语音识别模型**（无需手工推送外部模型），支持边说边出字（尾帧延迟 **`151–235ms`**）与零网常用语/词表兜底直译。
+- **离线端侧（装包即用 + `llama.cpp` 双档端侧大模型）**：APK 内置 **`47.5MB` `sherpa-onnx` `Zipformer Small INT8` 中英双语流式语音识别模型**（无需手工推送，边说边出字，尾帧 **`151–235ms`**），并集成独立 **`llama.cpp`（`llama-android 6.0.0`，含 ARMv8/ARMv9 SIMD 内核，与 `libonnxruntime.so` 零冲突）** 端侧流式翻译引擎，支持在控制台一键从魔搭国内源下载或切换 **`极速 0.5B`（`Qwen2.5-0.5B Q4_K_M`，469MB）** 与 **B 站 `Index-Translate-2B`（`Q4_K_M`，1.25GB）** 实现断网任意自由口语互译（未下载权重前自动保留 4ms 常用语词表保底）。
+- **面向头显面对面交谈的向外远场拾音**：针对 PICO 头显 4 麦克风空间阵列，真机收音优先绑定 **`AudioSource.CAMCORDER`（与外置双目摄像头同朝向的远场拾音通道）** 并配柔和远场增益保护，避免系统近场通话降噪把 `1.5–2.5m` 外对面说话人的声音当作背景噪音滤除（模拟器自动回退宿主机 `MIC`）。
 
 ### 3. 纯正 SpatialUI 多窗口协同与硬件算力域隔离
 - **极简三键悬浮主控坞 + 独立双栏控制台窗口**：主视野底部悬浮坞仅保留 `实时同传`、`端侧 / DeepSeek / 豆包` 引擎切换（支持收音中途无感热切换）与 `设置与记录` 三项核心操作；点击即可唤出单例 `WindowContainer` 双栏控制台（`940dp × 650dp`），左侧浏览完整双语会话流，右侧配置本地掩码 API Key、切换 DeepSeek ASR 来源并管理空间定位与视觉权限。
@@ -24,12 +25,13 @@
 
 ```mermaid
 flowchart LR
-    Mic["16kHz 实时麦克风"] -->|"100ms PCM 直推"| WS["豆包 Seed-Realtime 1.0 常驻 WS"]
+    Mic["4麦向外远场拾音 (真机 CAMCORDER / 16kHz)"] -->|"100ms PCM 直推"| WS["豆包 Seed-Realtime 1.0 常驻 WS"]
     Mic -->|"100ms 流式帧"| Zip["内置 Zipformer Small INT8 (47.5MB CPU)"]
     WS -->|"端到端同传 142-280ms"| Store["SpaceBubbleStore 响应式状态"]
     WS -->|"云端流式 ASR 86ms"| DS["DeepSeek Flash (无思考 SSE)"]
     Zip -->|"本地流式 ASR / 断网回退"| DS
-    Zip -->|"零网短语/词表兜底"| Store
+    Zip -->|"端侧自由句流式推理"| Llama["llama.cpp 端侧 GGUF (0.5B / B站 Index-2B)"]
+    Llama -->|"100% 断网神经互译"| Store
     DS -->|"首字上屏 291-644ms"| Store
     VST["双目 VST + 深度图 (真机 Hexagon NPU)"] -->|"face-mediapipe-pipeline + Readback"| Smooth["SpatialPoseSmoother 低通防抖"]
     Smooth -->|"CameraTarget Anchor / 模拟器仿真"| Bubble["头侧 SpatialUI 毛玻璃双语气泡"]
@@ -45,9 +47,13 @@ flowchart LR
 | :---: | :---: |
 | ![Doubao EN to ZH](docs/screenshots/06_doubao_seed_realtime_live.png) | ![Doubao ZH to EN](docs/screenshots/07_doubao_zh_to_en_live.png) |
 
-| DeepSeek Flash 无思考极速流式 + 精简三键主控坞 | 独立双栏控制台（双语会话流 + 双源 ASR 与权限管理） |
+| DeepSeek Flash 无思考极速流式 + 精简三键主控坞 | 端侧 B 站 Index-Translate-2B 离线自由句互译 |
 | :---: | :---: |
-| ![DeepSeek Flash Live](docs/screenshots/05_deepseek_flash_live.png) | ![Multi-Window Console](docs/screenshots/04_multiwindow_console.png) |
+| ![DeepSeek Flash Live](docs/screenshots/05_deepseek_flash_live.png) | ![Offline Index-Translate-2B](docs/screenshots/08_offline_llama_free_en.png) |
+
+| 独立双栏控制台（双语会话流 + 双源 ASR + 双档端侧 GGUF 管理） |
+| :---: |
+| ![Multi-Window Console](docs/screenshots/04_multiwindow_console.png) |
 
 ---
 
@@ -70,10 +76,11 @@ app/src/main/
     │   ├── SpatialMlFaceTracker.kt          # 真机 SpatialML 会话、管线链式提交与 frame_pose / post_det 张量回读
     │   ├── SpatialPermissionHelper.kt       # CAMERA / SPATIAL_DATA / RECORD_AUDIO 运行时权限快照与按需补授权
     │   └── SpatialRuntimeBridge.kt          # SpatialPoseSmoother 指数防抖滤波与模拟器 3D 轨迹发生器
-    ├── audio/SenseVoiceAsrEngine.kt         # sherpa-onnx 内置流式 Zipformer Small 解码与 100ms 零等待麦克风推流
+    ├── audio/SenseVoiceAsrEngine.kt         # CAMCORDER 向外远场拾音、内置流式 Zipformer 解码与 100ms 麦克风推流
     ├── translation/
     │   ├── DoubaoSeedRealtimeClient.kt      # 豆包 Seed-Realtime 1.0 常驻全双工 WebSocket（同传 + 云端流式 ASR 双模）
-    │   └── TranslationRouter.kt             # DeepSeek 无思考 SSE 流式翻译与离线零网兜底路由
+    │   ├── LocalLlamaTranslator.kt          # llama.cpp 端侧 GGUF 流式神经翻译引擎与魔搭国内源一键下载器
+    │   └── TranslationRouter.kt             # DeepSeek 无思考 SSE 流式翻译、端侧 llama.cpp 与词表保底统一路由
     ├── state/
     │   ├── SpaceBubbleState.kt              # 单一数据源全局响应式状态机
     │   └── ApiConfigStore.kt                # 本地私有 SharedPreferences 密钥持久化（源码零硬编码）

@@ -52,6 +52,8 @@ fun SpeakerBubblePanel(
         message.engineLabel.contains("DeepSeek", ignoreCase = true) -> "DeepSeek"
         message.engineLabel.contains("Seed-Realtime", ignoreCase = true) -> "豆包 Realtime"
         message.engineLabel.contains("豆包") -> "豆包"
+        message.engineLabel.contains("Index-2B", ignoreCase = true) -> "端侧 Index-2B"
+        message.engineLabel.contains("0.5B", ignoreCase = true) -> "端侧 0.5B"
         else -> "端侧离线"
     }
     val latencyText = if (message.latencyMs >= 1000L) {

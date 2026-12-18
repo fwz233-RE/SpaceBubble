@@ -27,6 +27,32 @@ enum class DeepSeekAsrSource(val label: String, val shortLabel: String) {
     LOCAL_ZIPFORMER("本地流式 Zipformer", "本地流式"),
 }
 
+enum class OfflineNmtTier(
+    val shortLabel: String,
+    val titleLabel: String,
+    val fileName: String,
+    val sizeLabel: String,
+    val minValidBytes: Long,
+    val modelScopeUrl: String,
+) {
+    FAST_0_5B(
+        shortLabel = "极速 0.5B",
+        titleLabel = "Qwen2.5-0.5B Q4_K_M",
+        fileName = "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        sizeLabel = "469MB",
+        minValidBytes = 450_000_000L,
+        modelScopeUrl = "https://www.modelscope.cn/api/v1/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/repo?Revision=master&FilePath=qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    ),
+    BILIBILI_INDEX_2B(
+        shortLabel = "B站 Index-2B",
+        titleLabel = "Index-Translate-2B Q4_K_M",
+        fileName = "Index-Translate-2B.Q4_K_M.gguf",
+        sizeLabel = "1.25GB",
+        minValidBytes = 1_200_000_000L,
+        modelScopeUrl = "https://www.modelscope.cn/api/v1/models/IndexTeam/Index-Translate-2B-GGUF/repo?Revision=master&FilePath=Index-Translate-2B.Q4_K_M.gguf",
+    ),
+}
+
 enum class DepthPreset(val label: String, val zMeters: Float) {
     NEAR("近 1.3m", -1.35f),
     MID("中 1.7m", -1.72f),
@@ -79,6 +105,7 @@ data class ApiSettings(
     val doubaoApiKey: String = "",
     val doubaoBaseUrl: String = "wss://openspeech.bytedance.com/api/v3/realtime",
     val doubaoModel: String = "1.3.0.0",
+    val offlineNmtTier: OfflineNmtTier = OfflineNmtTier.FAST_0_5B,
 )
 
 data class SpaceBubbleUiState(
@@ -93,6 +120,10 @@ data class SpaceBubbleUiState(
     val permissionRetryNonce: Int = 0,
     val asrModelReady: Boolean = false,
     val asrStatusNote: String = "Zipformer 流式模型检测中",
+    val offlineNmtInstalledTiers: Set<OfflineNmtTier> = emptySet(),
+    val offlineNmtDownloadingTier: OfflineNmtTier? = null,
+    val offlineNmtDownloadPercent: Int = 0,
+    val offlineNmtStatusNote: String = "未下载端侧 GGUF（当前使用词表保底）",
     val activeSpeaker: SpeakerId = SpeakerId.ALEX_EN,
     val engine: TranslationEngine = TranslationEngine.OFFLINE_EDGE,
     val depthPreset: DepthPreset = DepthPreset.MID,
@@ -194,6 +225,31 @@ object SpaceBubbleStore {
             it.copy(
                 apiSettings = it.apiSettings.copy(deepSeekAsrSource = source),
                 statusBanner = "DeepSeek 语音识别源已切换为：${source.label}",
+            )
+        }
+    }
+
+    fun selectOfflineNmtTier(tier: OfflineNmtTier) {
+        _state.update {
+            it.copy(
+                apiSettings = it.apiSettings.copy(offlineNmtTier = tier),
+                statusBanner = "端侧离线翻译模型档位已切换为：${tier.titleLabel}",
+            )
+        }
+    }
+
+    fun updateOfflineNmtStatus(
+        installed: Set<OfflineNmtTier>,
+        downloadingTier: OfflineNmtTier? = null,
+        downloadPercent: Int = 0,
+        note: String,
+    ) {
+        _state.update {
+            it.copy(
+                offlineNmtInstalledTiers = installed,
+                offlineNmtDownloadingTier = downloadingTier,
+                offlineNmtDownloadPercent = downloadPercent,
+                offlineNmtStatusNote = note,
             )
         }
     }
