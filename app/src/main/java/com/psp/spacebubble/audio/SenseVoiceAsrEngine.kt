@@ -1,0 +1,800 @@
+package com.psp.spacebubble.audio
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.SystemClock
+import android.util.Log
+import com.k2fsa.sherpa.onnx.EndpointConfig
+import com.k2fsa.sherpa.onnx.EndpointRule
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.sqrt
+
+data class AsrResult(
+    val text: String,
+    val detectedLang: String, // "en" or "zh"
+    val asrLatencyMs: Long, // Tail latency after speech ends (streaming) or full decode time (offline)
+    val usedRealSenseVoice: Boolean, // True when real on-device sherpa-onnx inference ran
+    val emotion: String = "",
+    val usedStreamingZipformer: Boolean = false,
+    val usedCloudStreamingAsr: Boolean = false,
+    val totalDecodeMs: Long = asrLatencyMs,
+) {
+    val engineShortTag: String
+        get() = when {
+            usedCloudStreamingAsr -> "云端流式ASR ${asrLatencyMs}ms"
+            usedStreamingZipformer -> "Zipformer流式 ${asrLatencyMs}ms"
+            usedRealSenseVoice -> "SenseVoice ${asrLatencyMs}ms"
+            else -> "WAV演示"
+        }
+}
+
+/**
+ * On-device bilingual streaming ASR engine powered by sherpa-onnx.
+ *
+ * Primary backend: Zipformer Streaming Bilingual ZH-EN INT8 (OnlineRecognizer), which decodes
+ * audio incrementally while the speaker is talking so tail latency after speech ends approaches 0ms.
+ * Loads model files from external app storage (/sdcard/Android/data/.../files/models/zipformer/)
+ * so the APK stays completely lightweight and store-compliant.
+ *
+ * Automatic fallback: SenseVoice INT8 (OfflineRecognizer) in models/sensevoice/ if Zipformer
+ * files have not been pushed yet.
+ */
+object SenseVoiceAsrEngine {
+    private const val TAG = "SpaceBubbleASR"
+    private const val SAMPLE_RATE = 16000
+    private const val STREAM_CHUNK_SAMPLES = 2560 // 160ms @ 16kHz
+
+    private val initMutex = Mutex()
+    @Volatile
+    private var onlineRecognizer: OnlineRecognizer? = null
+    @Volatile
+    private var offlineRecognizer: OfflineRecognizer? = null
+    @Volatile
+    private var usingStreamingZipformer: Boolean = false
+    @Volatile
+    private var modelReady: Boolean = false
+    @Volatile
+    private var modelStatusMsg: String = "流式 ASR 模型检测中"
+
+    private var micJob: Job? = null
+
+    fun isModelReady(): Boolean = modelReady
+    fun isStreamingZipformerActive(): Boolean = usingStreamingZipformer
+    fun statusMessage(): String = modelStatusMsg
+
+    fun zipformerModelDir(context: Context): File =
+        File(context.getExternalFilesDir(null), "models/zipformer")
+
+    fun modelDir(context: Context): File =
+        File(context.getExternalFilesDir(null), "models/sensevoice")
+
+    private const val BUNDLED_ZIPFORMER_ASSET_DIR = "models/zipformer_small"
+
+    suspend fun ensureInitialized(context: Context): Boolean = initMutex.withLock {
+        if (modelReady && (onlineRecognizer != null || offlineRecognizer != null)) return true
+        return withContext(Dispatchers.IO) {
+            // 1. Primary: Built-in APK asset Zipformer Small Bilingual ZH-EN INT8 (~47.5MB, zero setup, works offline out-of-the-box)
+            val assetFiles = try {
+                context.assets.list(BUNDLED_ZIPFORMER_ASSET_DIR)?.toSet().orEmpty()
+            } catch (_: Exception) {
+                emptySet()
+            }
+            if (
+                "encoder-epoch-99-avg-1.int8.onnx" in assetFiles &&
+                "decoder-epoch-99-avg-1.onnx" in assetFiles &&
+                "joiner-epoch-99-avg-1.int8.onnx" in assetFiles &&
+                "tokens.txt" in assetFiles
+            ) {
+                try {
+                    val t0 = SystemClock.elapsedRealtime()
+                    val config = OnlineRecognizerConfig(
+                        featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                        modelConfig = OnlineModelConfig(
+                            transducer = OnlineTransducerModelConfig(
+                                encoder = "$BUNDLED_ZIPFORMER_ASSET_DIR/encoder-epoch-99-avg-1.int8.onnx",
+                                decoder = "$BUNDLED_ZIPFORMER_ASSET_DIR/decoder-epoch-99-avg-1.onnx",
+                                joiner = "$BUNDLED_ZIPFORMER_ASSET_DIR/joiner-epoch-99-avg-1.int8.onnx",
+                            ),
+                            tokens = "$BUNDLED_ZIPFORMER_ASSET_DIR/tokens.txt",
+                            numThreads = 4,
+                            debug = false,
+                            provider = "cpu",
+                            modelType = "",
+                        ),
+                        enableEndpoint = true,
+                        endpointConfig = EndpointConfig(
+                            rule1 = EndpointRule(false, 2.4f, 0.0f),
+                            rule2 = EndpointRule(true, 0.8f, 0.0f),
+                            rule3 = EndpointRule(false, 0.0f, 15.0f),
+                        ),
+                        decodingMethod = "greedy_search",
+                    )
+                    onlineRecognizer = OnlineRecognizer(assetManager = context.assets, config = config)
+                    val cost = SystemClock.elapsedRealtime() - t0
+                    usingStreamingZipformer = true
+                    modelReady = true
+                    modelStatusMsg = "内置 Zipformer Small 流式双语模型已就绪（47MB · 加载 ${cost}ms）"
+                    Log.i(TAG, modelStatusMsg)
+                    return@withContext true
+                } catch (e: Exception) {
+                    Log.e(TAG, "Bundled Zipformer Small init failed, trying external models", e)
+                    onlineRecognizer = null
+                    usingStreamingZipformer = false
+                }
+            }
+
+            // 2. Fallback: External Streaming Zipformer Bilingual ZH-EN (OnlineRecognizer)
+            val zDir = zipformerModelDir(context)
+            val zEncoder = findFirstExisting(zDir, "encoder.int8.onnx", "encoder-epoch-99-avg-1.int8.onnx", "encoder.onnx")
+            val zDecoder = findFirstExisting(zDir, "decoder.onnx", "decoder.int8.onnx", "decoder-epoch-99-avg-1.int8.onnx")
+            val zJoiner = findFirstExisting(zDir, "joiner.int8.onnx", "joiner-epoch-99-avg-1.int8.onnx", "joiner.onnx")
+            val zTokens = File(zDir, "tokens.txt")
+
+            if (zEncoder != null && zDecoder != null && zJoiner != null && zTokens.exists()) {
+                try {
+                    val t0 = SystemClock.elapsedRealtime()
+                    val isZipformer2 = zEncoder.name == "encoder.int8.onnx"
+                    val config = OnlineRecognizerConfig(
+                        featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                        modelConfig = OnlineModelConfig(
+                            transducer = OnlineTransducerModelConfig(
+                                encoder = zEncoder.absolutePath,
+                                decoder = zDecoder.absolutePath,
+                                joiner = zJoiner.absolutePath,
+                            ),
+                            tokens = zTokens.absolutePath,
+                            numThreads = 4,
+                            debug = false,
+                            provider = "cpu",
+                            modelType = if (isZipformer2) "zipformer2" else "",
+                        ),
+                        enableEndpoint = true,
+                        endpointConfig = EndpointConfig(
+                            rule1 = EndpointRule(false, 2.4f, 0.0f),
+                            rule2 = EndpointRule(true, 0.8f, 0.0f),
+                            rule3 = EndpointRule(false, 0.0f, 15.0f),
+                        ),
+                        decodingMethod = "greedy_search",
+                    )
+                    onlineRecognizer = OnlineRecognizer(assetManager = null, config = config)
+                    val cost = SystemClock.elapsedRealtime() - t0
+                    usingStreamingZipformer = true
+                    modelReady = true
+                    modelStatusMsg = "Zipformer 流式中英双语模型已就绪（加载耗时 ${cost}ms）"
+                    Log.i(TAG, modelStatusMsg)
+                    return@withContext true
+                } catch (e: Exception) {
+                    Log.e(TAG, "Zipformer Streaming init failed, trying SenseVoice fallback", e)
+                    onlineRecognizer = null
+                    usingStreamingZipformer = false
+                }
+            }
+
+            // 2. Fallback to SenseVoice INT8 (OfflineRecognizer)
+            try {
+                val dir = modelDir(context)
+                val modelFile = File(dir, "model.int8.onnx")
+                val tokensFile = File(dir, "tokens.txt")
+
+                if (!modelFile.exists() || !tokensFile.exists()) {
+                    modelReady = false
+                    modelStatusMsg = "未检测到外部流式 ASR 模型，已启用内置演示兜底 (${zDir.absolutePath})"
+                    Log.w(TAG, modelStatusMsg)
+                    return@withContext false
+                }
+
+                val t0 = SystemClock.elapsedRealtime()
+                val config = OfflineRecognizerConfig(
+                    featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                    modelConfig = OfflineModelConfig(
+                        senseVoice = OfflineSenseVoiceModelConfig(
+                            model = modelFile.absolutePath,
+                            language = "",
+                            useInverseTextNormalization = true,
+                        ),
+                        tokens = tokensFile.absolutePath,
+                        numThreads = 4,
+                        debug = false,
+                        provider = "cpu",
+                    ),
+                )
+                offlineRecognizer = OfflineRecognizer(assetManager = null, config = config)
+                val cost = SystemClock.elapsedRealtime() - t0
+                usingStreamingZipformer = false
+                modelReady = true
+                modelStatusMsg = "SenseVoice INT8 端侧模型已就绪（加载耗时 ${cost}ms）"
+                Log.i(TAG, modelStatusMsg)
+                true
+            } catch (e: Exception) {
+                modelReady = false
+                modelStatusMsg = "端侧 ASR 加载异常：${e.javaClass.simpleName}: ${e.message}"
+                Log.e(TAG, modelStatusMsg, e)
+                false
+            }
+        }
+    }
+
+    private fun findFirstExisting(dir: File, vararg names: String): File? {
+        for (n in names) {
+            val f = File(dir, n)
+            if (f.exists() && f.isFile) return f
+        }
+        return null
+    }
+
+    /**
+     * Reads raw 16kHz mono PCM16 s16le bytes (after the WAV "data" chunk header) from assets
+     * for direct end-to-end streaming into Doubao Seed-Realtime WebSocket.
+     */
+    suspend fun readAssetPcm16Bytes(context: Context, assetPath: String): ByteArray =
+        withContext(Dispatchers.IO) {
+            val bytes = context.assets.open(assetPath).use { it.readBytes() }
+            extractPcm16DataBytes(bytes)
+        }
+
+    /**
+     * Transcribes a bundled 16kHz PCM WAV asset through the active on-device ASR engine.
+     * When Streaming Zipformer is active, feeds 160ms chunks incrementally, emitting live
+     * mid-speech [onPartial] updates and measuring tail latency after the final speech chunk.
+     */
+    suspend fun transcribeAssetWav(
+        context: Context,
+        assetPath: String,
+        paceRealtime: Boolean = false,
+        onPartial: (partialText: String, detectedLang: String, elapsedMs: Long) -> Unit = { _, _, _ -> },
+    ): AsrResult = withContext(Dispatchers.IO) {
+        val initialized = ensureInitialized(context)
+        val bytes = context.assets.open(assetPath).use { it.readBytes() }
+        val (samples, sampleRate) = decodePcm16Wav(bytes)
+
+        val online = onlineRecognizer
+        if (initialized && online != null) {
+            return@withContext decodeStreamingZipformer(
+                rec = online,
+                samples = samples,
+                sampleRate = sampleRate,
+                paceRealtime = paceRealtime,
+                onPartial = onPartial,
+            )
+        }
+
+        if (initialized && offlineRecognizer != null) {
+            return@withContext decodeSamples(samples, sampleRate)
+        }
+
+        // Fallback when model files haven't been pushed to external storage yet
+        val isZh = assetPath.contains("zh", ignoreCase = true)
+        AsrResult(
+            text = if (isZh) {
+                "开放时间早上九点至下午五点。"
+            } else {
+                "The tribal chieftain called for the boy and presented him with fifty pieces of gold."
+            },
+            detectedLang = if (isZh) "zh" else "en",
+            asrLatencyMs = 85L,
+            usedRealSenseVoice = false,
+            usedStreamingZipformer = false,
+        )
+    }
+
+    /**
+     * Incremental chunk-by-chunk decoding with Streaming Zipformer.
+     * Measures both cumulative CPU decode time and post-utterance tail latency.
+     */
+    private suspend fun decodeStreamingZipformer(
+        rec: OnlineRecognizer,
+        samples: FloatArray,
+        sampleRate: Int,
+        paceRealtime: Boolean,
+        onPartial: (partialText: String, detectedLang: String, elapsedMs: Long) -> Unit,
+    ): AsrResult {
+        val stream = rec.createStream()
+        var lastPartial = ""
+        val wallStart = SystemClock.elapsedRealtime()
+        var totalComputeMs = 0L
+        var firstTextMs = -1L
+
+        try {
+            var offset = 0
+            while (offset < samples.size) {
+                val end = (offset + STREAM_CHUNK_SAMPLES).coerceAtMost(samples.size)
+                val chunk = samples.copyOfRange(offset, end)
+                val chunkDurationMs = (chunk.size * 1000L) / sampleRate.coerceAtLeast(8000)
+
+                val c0 = SystemClock.elapsedRealtime()
+                stream.acceptWaveform(chunk, sampleRate)
+                while (rec.isReady(stream)) {
+                    rec.decode(stream)
+                }
+                val partialRaw = cleanZipformerText(rec.getResult(stream).text)
+                val cCost = SystemClock.elapsedRealtime() - c0
+                totalComputeMs += cCost
+
+                if (partialRaw.isNotEmpty() && partialRaw != lastPartial) {
+                    val elapsed = SystemClock.elapsedRealtime() - wallStart
+                    if (firstTextMs < 0L) firstTextMs = elapsed
+                    lastPartial = partialRaw
+                    val lang = normalizeLang("", partialRaw)
+                    onPartial(partialRaw, lang, elapsed)
+                }
+
+                offset = end
+                if (paceRealtime && offset < samples.size) {
+                    val remain = chunkDurationMs - cCost
+                    if (remain > 4L) delay(remain)
+                }
+            }
+
+            // Flush final encoder lookahead with 0.66s zero tail padding and measure true tail latency
+            val tailStart = SystemClock.elapsedRealtime()
+            val tailPad = FloatArray((sampleRate * 0.66f).toInt())
+            stream.acceptWaveform(tailPad, sampleRate)
+            stream.inputFinished()
+            while (rec.isReady(stream)) {
+                rec.decode(stream)
+            }
+            val finalText = cleanZipformerText(rec.getResult(stream).text)
+            val tailLatencyMs = (SystemClock.elapsedRealtime() - tailStart).coerceAtLeast(1L)
+            totalComputeMs += tailLatencyMs
+
+            val lang = normalizeLang("", finalText)
+            val reportedLatency = if (paceRealtime) tailLatencyMs else totalComputeMs
+            Log.i(
+                TAG,
+                "ZipformerStream decoded (pace=$paceRealtime, tailMs=${tailLatencyMs}ms, " +
+                    "totalCpuMs=${totalComputeMs}ms, firstTokenMs=${firstTextMs}ms, lang=$lang): $finalText"
+            )
+            return AsrResult(
+                text = finalText,
+                detectedLang = lang,
+                asrLatencyMs = reportedLatency,
+                usedRealSenseVoice = true,
+                usedStreamingZipformer = true,
+                totalDecodeMs = totalComputeMs,
+            )
+        } finally {
+            stream.release()
+        }
+    }
+
+    /**
+     * Transcribes raw float PCM samples [-1f, 1f] via active sherpa-onnx recognizer.
+     */
+    suspend fun decodeSamples(samples: FloatArray, sampleRate: Int = SAMPLE_RATE): AsrResult =
+        withContext(Dispatchers.IO) {
+            val online = onlineRecognizer
+            if (online != null && samples.isNotEmpty()) {
+                return@withContext decodeStreamingZipformer(
+                    rec = online,
+                    samples = samples,
+                    sampleRate = sampleRate,
+                    paceRealtime = false,
+                    onPartial = { _, _, _ -> },
+                )
+            }
+            val rec = offlineRecognizer
+            if (rec == null || samples.isEmpty()) {
+                return@withContext AsrResult(
+                    text = "",
+                    detectedLang = "en",
+                    asrLatencyMs = 0L,
+                    usedRealSenseVoice = false,
+                )
+            }
+            val t0 = SystemClock.elapsedRealtime()
+            val stream = rec.createStream()
+            try {
+                stream.acceptWaveform(samples, sampleRate)
+                rec.decode(stream)
+                val res = rec.getResult(stream)
+                val cost = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                val cleanText = res.text.trim()
+                val lang = normalizeLang(res.lang, cleanText)
+                Log.i(TAG, "SenseVoice decoded (${cost}ms, lang=$lang): $cleanText")
+                AsrResult(
+                    text = cleanText,
+                    detectedLang = lang,
+                    asrLatencyMs = cost,
+                    usedRealSenseVoice = true,
+                    emotion = res.emotion,
+                    usedStreamingZipformer = false,
+                )
+            } finally {
+                stream.release()
+            }
+        }
+
+    /**
+     * Starts live microphone capture (16kHz mono PCM16).
+     * When Streaming Zipformer is active, feeds 100ms chunks straight into OnlineStream,
+     * emits live mid-speech captions via [onPartial], and finalizes via native endpoint detection
+     * with near-0ms post-speech tail latency.
+     */
+    @SuppressLint("MissingPermission")
+    fun startMicCapture(
+        context: Context,
+        scope: CoroutineScope,
+        onStatus: (String) -> Unit,
+        onUtterance: suspend (AsrResult) -> Unit,
+        onRawPcmUtterance: (suspend (ByteArray) -> Boolean)? = null,
+        onPartial: ((partialText: String, detectedLang: String) -> Unit)? = null,
+    ) {
+        val previousJob = micJob
+        micJob = scope.launch(Dispatchers.IO) {
+            if (previousJob != null) {
+                try {
+                    previousJob.cancelAndJoin()
+                } catch (_: Exception) {
+                }
+            }
+            val ok = ensureInitialized(context)
+            if (!ok && onRawPcmUtterance == null) {
+                onStatus("麦克风需先推送端侧 ASR 模型，可使用下方 WAV 实测")
+                return@launch
+            }
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(SAMPLE_RATE / 2)
+
+            val recorder = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2,
+                )
+            } catch (e: Exception) {
+                onStatus("麦克风初始化失败：${e.message}")
+                return@launch
+            }
+
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder.release()
+                onStatus("当前环境未检测到可用麦克风硬件")
+                return@launch
+            }
+
+            val online = onlineRecognizer
+            if (online != null && onRawPcmUtterance == null) {
+                runStreamingZipformerMicLoop(
+                    recorder = recorder,
+                    rec = online,
+                    onStatus = onStatus,
+                    onPartial = onPartial,
+                    onUtterance = onUtterance,
+                )
+                return@launch
+            }
+
+            // Fallback RMS endpoint loop for offline SenseVoice
+            val chunk = ShortArray(1600) // 100ms chunks
+            val utteranceBuffer = ArrayList<Float>(SAMPLE_RATE * 6)
+            var speechActive = false
+            var silenceChunks = 0
+
+            try {
+                recorder.startRecording()
+                onStatus("麦克风实时收音中（中英文自动识别）…")
+
+                while (isActive) {
+                    val read = recorder.read(chunk, 0, chunk.size)
+                    if (read <= 0) continue
+
+                    var sumSq = 0.0
+                    for (i in 0 until read) {
+                        val f = chunk[i] / 32768f
+                        sumSq += f * f
+                    }
+                    val rms = sqrt(sumSq / read)
+
+                    if (rms > 0.022) {
+                        speechActive = true
+                        silenceChunks = 0
+                        for (i in 0 until read) {
+                            utteranceBuffer.add(chunk[i] / 32768f)
+                        }
+                    } else if (speechActive) {
+                        silenceChunks++
+                        for (i in 0 until read) {
+                            utteranceBuffer.add(chunk[i] / 32768f)
+                        }
+                        if (silenceChunks >= 8 || utteranceBuffer.size >= SAMPLE_RATE * 8) {
+                            val pcm = utteranceBuffer.toFloatArray()
+                            utteranceBuffer.clear()
+                            speechActive = false
+                            silenceChunks = 0
+
+                            if (pcm.size >= SAMPLE_RATE / 3) {
+                                var handledByCloud = false
+                                if (onRawPcmUtterance != null) {
+                                    val rawBytes = floatPcmToS16LeBytes(pcm)
+                                    handledByCloud = onRawPcmUtterance(rawBytes)
+                                }
+                                if (!handledByCloud) {
+                                    val asr = decodeSamples(pcm, SAMPLE_RATE)
+                                    if (asr.text.isNotBlank()) {
+                                        onUtterance(asr)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Mic loop ended", e)
+            } finally {
+                try {
+                    recorder.stop()
+                } catch (_: Exception) {
+                }
+                recorder.release()
+            }
+        }
+    }
+
+    private suspend fun runStreamingZipformerMicLoop(
+        recorder: AudioRecord,
+        rec: OnlineRecognizer,
+        onStatus: (String) -> Unit,
+        onPartial: ((partialText: String, detectedLang: String) -> Unit)?,
+        onUtterance: suspend (AsrResult) -> Unit,
+    ) {
+        val chunk = ShortArray(1600) // 100ms chunks
+        val floats = FloatArray(chunk.size)
+        val stream = rec.createStream()
+        var lastPartial = ""
+        var segmentDecodeMs = 0L
+
+        try {
+            recorder.startRecording()
+            onStatus("Zipformer 端侧流式收音中（边说边出字，中英双语）…")
+
+            while (kotlinx.coroutines.currentCoroutineContext().let { micJob?.isActive == true }) {
+                val read = recorder.read(chunk, 0, chunk.size)
+                if (read <= 0) continue
+
+                val slice = if (read == floats.size) floats else FloatArray(read)
+                for (i in 0 until read) {
+                    slice[i] = chunk[i] / 32768f
+                }
+
+                val t0 = SystemClock.elapsedRealtime()
+                stream.acceptWaveform(slice, SAMPLE_RATE)
+                while (rec.isReady(stream)) {
+                    rec.decode(stream)
+                }
+                val chunkCost = SystemClock.elapsedRealtime() - t0
+                val text = cleanZipformerText(rec.getResult(stream).text)
+                if (text.isNotEmpty()) {
+                    segmentDecodeMs += chunkCost
+                }
+
+                if (text.isNotEmpty() && text != lastPartial) {
+                    lastPartial = text
+                    onPartial?.invoke(text, normalizeLang("", text))
+                }
+
+                if (rec.isEndpoint(stream)) {
+                    if (text.isNotBlank()) {
+                        val tailMs = chunkCost.coerceAtLeast(1L)
+                        val lang = normalizeLang("", text)
+                        Log.i(TAG, "ZipformerStream live endpoint (tailMs=${tailMs}ms, lang=$lang): $text")
+                        onUtterance(
+                            AsrResult(
+                                text = text,
+                                detectedLang = lang,
+                                asrLatencyMs = tailMs,
+                                usedRealSenseVoice = true,
+                                usedStreamingZipformer = true,
+                                totalDecodeMs = segmentDecodeMs.coerceAtLeast(tailMs),
+                            )
+                        )
+                    }
+                    rec.reset(stream)
+                    lastPartial = ""
+                    segmentDecodeMs = 0L
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Streaming Zipformer mic loop ended", e)
+        } finally {
+            stream.release()
+            try {
+                recorder.stop()
+            } catch (_: Exception) {
+            }
+            recorder.release()
+        }
+    }
+
+    /**
+     * Zero-wait 100ms raw PCM16 16kHz microphone streamer for full-duplex simultaneous
+     * cloud translation (Doubao Seed-Realtime persistent WebSocket). Pushes every 100ms
+     * chunk immediately without waiting for local 800ms silence endpointing.
+     */
+    @SuppressLint("MissingPermission")
+    fun startLivePcm100msStream(
+        scope: CoroutineScope,
+        onStatus: (String) -> Unit,
+        onChunk100ms: (ByteArray) -> Unit,
+    ) {
+        val previousJob = micJob
+        micJob = scope.launch(Dispatchers.IO) {
+            if (previousJob != null) {
+                try {
+                    previousJob.cancelAndJoin()
+                } catch (_: Exception) {
+                }
+            }
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(SAMPLE_RATE / 2)
+
+            val recorder = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2,
+                )
+            } catch (e: Exception) {
+                onStatus("麦克风初始化失败：${e.message}")
+                return@launch
+            }
+
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder.release()
+                onStatus("当前环境未检测到可用麦克风硬件")
+                return@launch
+            }
+
+            val chunkShorts = ShortArray(1600) // 100ms @ 16kHz
+            val byteBuf = ByteBuffer.allocate(chunkShorts.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+
+            try {
+                recorder.startRecording()
+                onStatus("豆包全双工长连接实时同传中（100ms 直推流，边说边译）…")
+                while (isActive) {
+                    val read = recorder.read(chunkShorts, 0, chunkShorts.size)
+                    if (read <= 0) continue
+                    byteBuf.clear()
+                    for (i in 0 until read) {
+                        byteBuf.putShort(chunkShorts[i])
+                    }
+                    onChunk100ms(byteBuf.array().copyOf(read * 2))
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Live 100ms PCM stream ended", e)
+            } finally {
+                try {
+                    recorder.stop()
+                } catch (_: Exception) {
+                }
+                recorder.release()
+            }
+        }
+    }
+
+    fun stopMicCapture() {
+        micJob?.cancel()
+        micJob = null
+    }
+
+    fun release() {
+        stopMicCapture()
+        onlineRecognizer?.release()
+        onlineRecognizer = null
+        offlineRecognizer?.release()
+        offlineRecognizer = null
+        usingStreamingZipformer = false
+        modelReady = false
+    }
+
+    private fun cleanZipformerText(raw: String): String {
+        val trimmed = raw.trim().replace(Regex("\\s+"), " ")
+        if (trimmed.isEmpty()) return ""
+        // Remove stray spaces between consecutive CJK characters if any
+        val cjkClean = trimmed.replace(Regex("([\\u4e00-\\u9fff])\\s+([\\u4e00-\\u9fff])"), "$1$2")
+        // Zipformer Small Bilingual outputs UPPERCASE Latin tokens; convert pure ALL-CAPS to readable sentence case
+        val hasUpper = cjkClean.any { it in 'A'..'Z' }
+        val hasLower = cjkClean.any { it in 'a'..'z' }
+        if (hasUpper && !hasLower) {
+            val lower = cjkClean.lowercase()
+            return lower.replaceFirstChar { if (it in 'a'..'z') it.uppercaseChar() else it }
+        }
+        return cjkClean
+    }
+
+    private fun normalizeLang(rawLang: String, text: String): String {
+        val cjkCount = text.count { it.code in 0x4E00..0x9FFF }
+        val latinCount = text.count { it in 'a'..'z' || it in 'A'..'Z' }
+        if (cjkCount >= 2 && cjkCount >= latinCount / 2) return "zh"
+        if (latinCount >= 4 && cjkCount == 0) return "en"
+        val lower = rawLang.lowercase()
+        if (lower.contains("en")) return "en"
+        if (lower.contains("zh") || lower.contains("yue")) return "zh"
+        return if (cjkCount > 0) "zh" else "en"
+    }
+
+    private fun floatPcmToS16LeBytes(samples: FloatArray): ByteArray {
+        val bb = ByteBuffer.allocate(samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (f in samples) {
+            val v = (f * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+            bb.putShort(v)
+        }
+        return bb.array()
+    }
+
+    private fun extractPcm16DataBytes(bytes: ByteArray): ByteArray {
+        if (bytes.size < 44) return ByteArray(0)
+        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        var offset = 12
+        while (offset + 8 <= bytes.size) {
+            val chunkId = String(bytes, offset, 4, Charsets.US_ASCII)
+            val chunkSize = bb.getInt(offset + 4)
+            if (chunkId == "data") {
+                val dataStart = offset + 8
+                val dataLen = chunkSize.coerceAtMost(bytes.size - dataStart).coerceAtLeast(0)
+                return bytes.copyOfRange(dataStart, dataStart + dataLen)
+            }
+            offset += 8 + chunkSize
+        }
+        return bytes.copyOfRange(44, bytes.size)
+    }
+
+    private fun decodePcm16Wav(bytes: ByteArray): Pair<FloatArray, Int> {
+        if (bytes.size < 44) return FloatArray(0) to SAMPLE_RATE
+        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val sampleRate = bb.getInt(24).takeIf { it in 8000..48000 } ?: SAMPLE_RATE
+
+        // Scan chunks to locate "data" header safely
+        var offset = 12
+        while (offset + 8 <= bytes.size) {
+            val chunkId = String(bytes, offset, 4, Charsets.US_ASCII)
+            val chunkSize = bb.getInt(offset + 4)
+            if (chunkId == "data") {
+                val dataStart = offset + 8
+                val dataLen = chunkSize.coerceAtMost(bytes.size - dataStart)
+                val numSamples = dataLen / 2
+                val out = FloatArray(numSamples)
+                for (i in 0 until numSamples) {
+                    val sample = bb.getShort(dataStart + i * 2)
+                    out[i] = sample / 32768f
+                }
+                return out to sampleRate
+            }
+            offset += 8 + chunkSize
+        }
+        return FloatArray(0) to sampleRate
+    }
+}

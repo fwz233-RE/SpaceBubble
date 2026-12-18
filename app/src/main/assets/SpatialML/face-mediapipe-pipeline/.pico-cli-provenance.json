@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "source": "huggingface",
+  "repositoryId": "picoxr/face-mediapipe-pipeline",
+  "requestedRevision": "main",
+  "resolvedRevision": "6ca583b360a9c3270b6fad8e3901565a2ddb96bb",
+  "archiveName": "face-mediapipe-pipeline.zip",
+  "archiveBytes": 385369,
+  "archiveSha256": "9a373e99a25a4e91704d72242bf88a2d3d677b116e9663bccee501c983b815e5"
+}

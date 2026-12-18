@@ -1,0 +1,145 @@
+package com.psp.spacebubble.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.pico.spatial.ui.design.Button
+import com.pico.spatial.ui.design.ButtonDefaults
+import com.pico.spatial.ui.design.PicoTheme
+import com.pico.spatial.ui.design.SegmentControl
+import com.pico.spatial.ui.design.SegmentControlDefaults
+import com.pico.spatial.ui.design.SegmentItem
+import com.pico.spatial.ui.design.Text
+import com.pico.spatial.ui.design.itemContentPadding
+import com.pico.spatial.ui.design.textStyle
+import com.pico.spatial.ui.foundation.material.backgroundMaterial
+import com.pico.spatial.ui.platform.Material
+import com.psp.spacebubble.state.SpaceBubbleUiState
+import com.psp.spacebubble.state.TranslationEngine
+
+/**
+ * Google Android XR "Orbiter" floating control bar.
+ * Production-clean single-row translucent dark-glass capsule with ONLY the three essential
+ * user actions: Live Translate Mic, Engine Switch (端侧 / DeepSeek / 豆包), and Settings & History.
+ */
+@Composable
+fun ControlDockPanel(
+    state: SpaceBubbleUiState,
+    onSelectEngine: (TranslationEngine) -> Unit,
+    onToggleMic: () -> Unit,
+    onToggleConsoleWindow: () -> Unit,
+) {
+    val tokens = GoogleSpatialTheme.forSpeaker(state.activeSpeaker)
+    val pillShape = RoundedCornerShape(999.dp)
+    val segmentSpec = SegmentControlDefaults.Small
+
+    Row(
+        modifier = Modifier
+            .size(640.dp, 88.dp)
+            .clip(pillShape)
+            .backgroundMaterial(enable = true, style = Material.Regular)
+            .background(tokens.glassSurface)
+            .border(1.dp, tokens.glassRim, pillShape)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 1. Primary Material 3 Expressive FAB Pill: Live Translate Mic
+        Button(
+            onClick = onToggleMic,
+            size = ButtonDefaults.Regular,
+            shape = pillShape,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (state.isListeningMic) tokens.recordingContainer else tokens.primary,
+                contentColor = if (state.isListeningMic) tokens.onRecordingContainer else tokens.onPrimary,
+            ),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(if (state.isListeningMic) tokens.onRecordingContainer else tokens.onPrimary),
+                )
+                Text(
+                    text = if (state.isListeningMic) "停止同传" else "实时同传",
+                    style = PicoTheme.typography.labelLarge.copy(fontSize = 15.sp),
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        HairlineDivider(tokens)
+
+        // 2. Sleek inline Engine Segment Pill (端侧 / DeepSeek / 豆包)
+        SegmentControl(
+            modifier = Modifier
+                .weight(1f)
+                .height(segmentSpec.height),
+            cornerRadius = 999.dp,
+            backgroundColor = tokens.surfaceContainerLow,
+        ) {
+            listOf(
+                TranslationEngine.OFFLINE_EDGE to "端侧",
+                TranslationEngine.DEEPSEEK_CLOUD to "DeepSeek",
+                TranslationEngine.DOUBAO_CLOUD to "豆包",
+            ).forEach { (engine, label) ->
+                SegmentItem(
+                    selected = state.engine == engine,
+                    onClick = { onSelectEngine(engine) },
+                    title = { Text(label) },
+                    contentPadding = segmentSpec.itemContentPadding(),
+                    textStyle = segmentSpec.textStyle(),
+                    colors = SegmentControlDefaults.colors(
+                        itemContentColor = tokens.onSurfaceVariant,
+                        selectedItemBackgroundColor = tokens.surfaceContainerHigh,
+                        selectedItemContentColor = tokens.onSurface,
+                    ),
+                )
+            }
+        }
+
+        HairlineDivider(tokens)
+
+        // 3. Secondary Window toggle pill (Settings, ASR Source, API Keys & History)
+        Button(
+            onClick = onToggleConsoleWindow,
+            size = ButtonDefaults.Small,
+            shape = pillShape,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (state.consoleWindowOpen) tokens.primaryContainer else tokens.surfaceContainerHigh,
+                contentColor = if (state.consoleWindowOpen) tokens.onPrimaryContainer else tokens.onSurface,
+            ),
+        ) {
+            Text(if (state.consoleWindowOpen) "收起面板" else "设置与记录")
+        }
+    }
+}
+
+@Composable
+private fun HairlineDivider(tokens: M3SpatialTokens) {
+    Box(
+        modifier = Modifier
+            .width(1.dp)
+            .height(34.dp)
+            .background(tokens.dividerHairline),
+    )
+}
