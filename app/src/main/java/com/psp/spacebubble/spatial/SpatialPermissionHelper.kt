@@ -14,15 +14,16 @@ data class SpatialPermissionSnapshot(
     val spatialDataGranted: Boolean = false,
     val audioGranted: Boolean = false,
 ) {
-    /** True when SpatialML Readback Mode has the required camera permission (plus spatial data if enforced by ROM). */
+    /**
+     * SpatialML `face-mediapipe-pipeline` Readback Mode consumes rectified VST stereo camera tensors
+     * and only requires `android.permission.CAMERA` (must NOT block on Spatial Mesh `SPATIAL_DATA`).
+     */
     val readbackReady: Boolean
-        get() = cameraGranted && spatialDataGranted
+        get() = cameraGranted
 
     fun summaryLabel(): String = when {
-        readbackReady -> "相机 + 空间数据已授权"
-        cameraGranted && !spatialDataGranted -> "缺 SPATIAL_DATA 空间权限"
-        !cameraGranted && spatialDataGranted -> "缺 CAMERA 相机权限"
-        else -> "未授相机/空间权限"
+        cameraGranted -> "相机视觉已授权"
+        else -> "未授 CAMERA 相机权限"
     }
 }
 
@@ -65,12 +66,12 @@ object SpatialPermissionHelper {
                 PackageManager.PERMISSION_GRANTED
             ) {
                 add(Manifest.permission.CAMERA)
-            }
-            if (isPermissionDefinedOnDevice(activity, PERMISSION_SPATIAL_DATA) &&
-                ContextCompat.checkSelfPermission(activity, PERMISSION_SPATIAL_DATA) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                add(PERMISSION_SPATIAL_DATA)
+                if (isPermissionDefinedOnDevice(activity, PERMISSION_SPATIAL_DATA) &&
+                    ContextCompat.checkSelfPermission(activity, PERMISSION_SPATIAL_DATA) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    add(PERMISSION_SPATIAL_DATA)
+                }
             }
             if (includeAudio &&
                 ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) !=

@@ -70,7 +70,17 @@ class SpatialMlFaceTracker(
     private val _trackState = MutableStateFlow(LiveFaceTrackFrame())
     val trackState: StateFlow<LiveFaceTrackFrame> = _trackState.asStateFlow()
 
-    fun start(isEmulator: Boolean) {
+    fun isActivelyRunning(): Boolean {
+        if (workerJob?.isActive != true) return false
+        return when (_trackState.value.phase) {
+            SpatialMlTrackerPhase.CONNECTING_SERVICE,
+            SpatialMlTrackerPhase.RUNNING_SEARCHING,
+            SpatialMlTrackerPhase.TRACKING_FACE_LOCKED -> true
+            else -> false
+        }
+    }
+
+    fun start(isEmulator: Boolean, forceRestart: Boolean = false) {
         if (isEmulator) {
             _trackState.value = LiveFaceTrackFrame(
                 phase = SpatialMlTrackerPhase.EMULATOR_BYPASS,
@@ -85,8 +95,12 @@ class SpatialMlFaceTracker(
             _trackState.value = LiveFaceTrackFrame(
                 phase = SpatialMlTrackerPhase.AWAITING_PERMISSION,
                 hasFaceLock = false,
-                statusMessage = "真机 SpatialML 需要授权（${perms.summaryLabel()}），当前使用仿真兜底",
+                statusMessage = "等待授予相机视觉权限（${perms.summaryLabel()}）…",
             )
+            return
+        }
+
+        if (!forceRestart && isActivelyRunning()) {
             return
         }
 
@@ -120,47 +134,52 @@ class SpatialMlFaceTracker(
         var session: SpatialMLSession? = null
 
         try {
-            instance = SpatialMLInstance.create(appContext)
-            val deadline = SystemClock.elapsedRealtime() + SERVICE_READY_TIMEOUT_MS
-            while (scope.isActive && gen == generation && !instance.ready) {
-                if (SystemClock.elapsedRealtime() > deadline) {
-                    publishIfCurrent(
-                        gen,
-                        LiveFaceTrackFrame(
-                            phase = SpatialMlTrackerPhase.UNAVAILABLE_FALLBACK,
-                            statusMessage = "SpatialML 服务连接超时，已回退 3D 仿真模式",
+            // Bounded startup retry in case PICO SpatialML service is cold-starting right after OS permission dialog
+            for (attempt in 1..2) {
+                instance = SpatialMLInstance.create(appContext)
+                val deadline = SystemClock.elapsedRealtime() + SERVICE_READY_TIMEOUT_MS
+                while (scope.isActive && gen == generation && instance?.ready != true) {
+                    if (SystemClock.elapsedRealtime() > deadline) {
+                        break
+                    }
+                    delay(READY_POLL_MS)
+                }
+                if (!scope.isActive || gen != generation) return
+                if (instance?.ready == true) {
+                    // Explicit zero-size disabled container per official Full Space Readback Mode spec
+                    session = instance.createSession(
+                        SpatialMLSession.InitInfo(
+                            imageWidth = VST_WIDTH,
+                            imageHeight = VST_HEIGHT,
+                            containerWidth = 0,
+                            containerHeight = 0,
+                            containerDepth = 0,
+                            containerType = SpatialMLSession.ContainerType.DISABLED,
                         )
                     )
-                    return
+                    if (session != null) break
                 }
-                delay(READY_POLL_MS)
+                if (attempt == 1) {
+                    Log.w(TAG, "SpatialML service/session not ready on attempt 1; retrying once after 1.2s")
+                    session = null
+                    instance = null
+                    delay(1_200L)
+                }
             }
-            if (!scope.isActive || gen != generation) return
-
-            // ContainerType.DISABLED because SpaceBubble renders its own Full Space Compose bubble
-            session = instance.createSession(
-                SpatialMLSession.InitInfo(
-                    imageWidth = VST_WIDTH,
-                    imageHeight = VST_HEIGHT,
-                    containerWidth = 1000,
-                    containerHeight = 1000,
-                    containerDepth = 10,
-                    containerType = SpatialMLSession.ContainerType.DISABLED,
-                )
-            )
-            if (session == null) {
+            val activeSession = session
+            if (activeSession == null) {
                 publishIfCurrent(
                     gen,
                     LiveFaceTrackFrame(
                         phase = SpatialMlTrackerPhase.UNAVAILABLE_FALLBACK,
-                        statusMessage = "SpatialML 会话创建返回空，已回退 3D 仿真模式",
+                        statusMessage = "SpatialML 服务连接或会话创建未就绪，已回退正前方稳定锚点",
                     )
                 )
                 return
             }
 
             // Mandatory: load Pipeline Zoo package via Kotlin SDK package loader
-            val bundle = session.loadPipelinePackageFromAssets(PACKAGE_ASSET_ROOT)
+            val bundle = activeSession.loadPipelinePackageFromAssets(PACKAGE_ASSET_ROOT)
             val detection = bundle.pipelines["detection"]
                 ?: error("face-mediapipe-pipeline missing 'detection' pipeline")
             val display = bundle.pipelines["display"]
@@ -386,8 +405,8 @@ class SpatialMlFaceTracker(
         private const val MIN_VALID_SCALE = 0.01f
         private const val SERVICE_READY_TIMEOUT_MS = 8_000L
         private const val READY_POLL_MS = 120L
-        private const val FRAME_INTERVAL_MS = 66L // ~15 FPS
-        private const val FACE_HOLD_MS = 500L
+        private const val FRAME_INTERVAL_MS = 50L // ~20 FPS for crisp head follow
+        private const val FACE_HOLD_MS = 1_800L // Hold last locked 3D head pose across blinks & brief head turns
         private const val ERROR_BACKOFF_MS = 350L
         private const val MAX_CONSECUTIVE_ERRORS = 6
     }

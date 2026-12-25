@@ -604,10 +604,10 @@ fun TranscriptConsoleWindow() {
                         }
 
                         val p = state.pose.smoothedPosition
-                        val permTag = if (state.cameraPermissionGranted && state.spatialDataPermissionGranted) {
+                        val permTag = if (state.cameraPermissionGranted) {
                             "视觉权限就绪"
                         } else {
-                            "待授 CAMERA/SPATIAL"
+                            "待授 CAMERA"
                         }
                         Text(
                             text = String.format(
@@ -638,7 +638,7 @@ fun TranscriptConsoleWindow() {
                                     ),
                                 )
                             }
-                            if (!state.cameraPermissionGranted || !state.spatialDataPermissionGranted) {
+                            if (!state.cameraPermissionGranted) {
                                 ButtonChip(
                                     label = { Text("授权视觉") },
                                     onClick = {

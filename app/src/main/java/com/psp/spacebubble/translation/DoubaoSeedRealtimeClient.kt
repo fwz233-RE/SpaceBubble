@@ -74,6 +74,7 @@ interface DoubaoLiveStreamListener {
         tailLatencyMs: Long,
         warm: Boolean,
     ) {}
+    fun onLiveSocketLost(reason: String) {}
 }
 
 /**
@@ -93,9 +94,9 @@ object DoubaoSeedRealtimeClient {
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS) // persistent full-duplex socket
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
             .pingInterval(15, TimeUnit.SECONDS)
             .build()
     }
@@ -119,6 +120,11 @@ object DoubaoSeedRealtimeClient {
     private var sessionReady: Boolean = false
     @Volatile
     private var lastActivityMs: Long = 0L
+    @Volatile
+    private var lastConnectFailAtMs: Long = 0L
+    @Volatile
+    private var lastSavedSettings: ApiSettings? = null
+    private val liveReconnecting = AtomicBoolean(false)
     @Volatile
     private var sessionReadyDeferred: CompletableDeferred<Boolean>? = null
     @Volatile
@@ -151,6 +157,11 @@ object DoubaoSeedRealtimeClient {
 
     fun isConnected(): Boolean = webSocket != null && sessionReady
 
+    fun isRecentlyUnreachable(windowMs: Long = 25_000L): Boolean {
+        val failedAt = lastConnectFailAtMs
+        return failedAt > 0L && (SystemClock.elapsedRealtime() - failedAt) < windowMs
+    }
+
     fun setLiveListener(listener: DoubaoLiveStreamListener?) {
         liveListener = listener
     }
@@ -162,6 +173,7 @@ object DoubaoSeedRealtimeClient {
     suspend fun ensureConnected(settings: ApiSettings): Pair<Boolean, Boolean> = withContext(Dispatchers.IO) {
         val apiKey = settings.doubaoApiKey.trim()
         if (apiKey.isEmpty()) return@withContext (false to false)
+        lastSavedSettings = settings
         val endpoint = settings.doubaoBaseUrl.trim().takeIf { it.startsWith("ws") } ?: DEFAULT_ENDPOINT
         val wireModel = resolveWireModel(settings.doubaoModel)
         val foreignLang = settings.foreignLanguage
@@ -257,9 +269,12 @@ object DoubaoSeedRealtimeClient {
             })
             webSocket = ws
 
-            val ok = withTimeoutOrNull(8_000L) { readyDef.await() } ?: false
+            val ok = withTimeoutOrNull(3_800L) { readyDef.await() } ?: false
             if (!ok) {
+                lastConnectFailAtMs = SystemClock.elapsedRealtime()
                 closeInternal("connect_timeout")
+            } else {
+                lastConnectFailAtMs = 0L
             }
             return@withContext (ok to false)
         }
@@ -270,8 +285,12 @@ object DoubaoSeedRealtimeClient {
      * (used by continuous microphone simultaneous interpretation mode — ZERO local silence wait!).
      */
     fun sendLiveAudioChunk(pcm16kBytes: ByteArray): Boolean {
-        val ws = webSocket ?: return false
-        if (!sessionReady || pcm16kBytes.isEmpty()) return false
+        if (pcm16kBytes.isEmpty()) return false
+        val ws = webSocket
+        if (ws == null || !sessionReady) {
+            triggerLiveAutoReconnectIfNeeded()
+            return false
+        }
         val b64 = Base64.encodeToString(pcm16kBytes, Base64.NO_WRAP)
         synchronized(stateLock) {
             // Track latest audio activity time so TTFT measures post-speech latency accurately
@@ -280,12 +299,34 @@ object DoubaoSeedRealtimeClient {
             }
         }
         lastActivityMs = SystemClock.elapsedRealtime()
-        return ws.send(
+        val sent = ws.send(
             JSONObject().apply {
                 put("type", "input_audio_buffer.append")
                 put("audio", b64)
             }.toString()
         )
+        if (!sent) {
+            triggerLiveAutoReconnectIfNeeded()
+        }
+        return sent
+    }
+
+    private fun triggerLiveAutoReconnectIfNeeded() {
+        val cfg = lastSavedSettings ?: return
+        if (!liveMicActive) return
+        if (!liveReconnecting.compareAndSet(false, true)) return
+        asrSettleScope.launch {
+            try {
+                liveListener?.onConnectionState(false, "豆包长连接重连中…")
+                val (ok, _) = ensureConnected(cfg)
+                if (!ok && liveMicActive) {
+                    liveListener?.onLiveSocketLost("豆包长连接不可达，已切换极速互备通道")
+                }
+            } finally {
+                delay(1_500L)
+                liveReconnecting.set(false)
+            }
+        }
     }
 
     @Volatile
@@ -705,6 +746,7 @@ object DoubaoSeedRealtimeClient {
                 "session.created" -> {
                     val readyMs = SystemClock.elapsedRealtime() - connectStartMs
                     sessionReady = true
+                    lastConnectFailAtMs = 0L
                     lastActivityMs = SystemClock.elapsedRealtime()
                     Log.i(TAG, "Persistent Seed-Realtime session.created in ${readyMs}ms")
                     sessionReadyDeferred?.let { if (!it.isCompleted) it.complete(true) }
@@ -847,17 +889,19 @@ object DoubaoSeedRealtimeClient {
                 "response.output_text.delta" -> {
                     val delta = obj.optString("delta", "").ifEmpty { obj.optString("text", "") }
                     if (delta.isEmpty()) return
+                    val qid = obj.optString("question_id", "")
                     val now = SystemClock.elapsedRealtime()
                     val (tid, partial, ttft, cb) = synchronized(stateLock) {
                         if (activeTurnAsrOnly || liveAsrOnlyMode) return
                         // Ignore stale proactive-idle responses only when no live mic and no active turn
                         if (!liveMicActive && activeTurnDeferred == null) return
+                        val mappedTid = if (qid.isNotEmpty()) itemToTurnId[qid] ?: activeTurnId else activeTurnId
                         val refStart = if (activeTurnAudioEndMs > 0L) activeTurnAudioEndMs else now
                         if (activeTurnFirstTextMs < 0L) {
                             activeTurnFirstTextMs = (now - refStart).coerceAtLeast(1L)
                         }
                         activeResponseText.append(delta)
-                        Quad(activeTurnId, activeResponseText.toString(), activeTurnFirstTextMs, activeOnDelta)
+                        Quad(mappedTid, activeResponseText.toString(), activeTurnFirstTextMs, activeOnDelta)
                     }
                     cb?.invoke(partial, ttft)
                     liveListener?.onLiveTranslationDelta(tid, partial, ttft)
@@ -865,6 +909,7 @@ object DoubaoSeedRealtimeClient {
 
                 "response.output_text.done" -> {
                     val doneText = obj.optString("text", "").ifEmpty { obj.optString("delta", "") }.trim()
+                    val qid = obj.optString("question_id", "")
                     val now = SystemClock.elapsedRealtime()
                     val (tid, finalOut, ttft, totalFromEnd, tr, fallbackLang, warm, cb) = synchronized(stateLock) {
                         if (activeTurnAsrOnly || liveAsrOnlyMode) {
@@ -875,6 +920,7 @@ object DoubaoSeedRealtimeClient {
                             ws.send(JSONObject().put("type", "response.cancel").toString())
                             return
                         }
+                        val mappedTid = if (qid.isNotEmpty()) itemToTurnId[qid] ?: activeTurnId else activeTurnId
                         val refStart = if (activeTurnAudioEndMs > 0L) activeTurnAudioEndMs else now
                         if (activeTurnFirstTextMs < 0L) {
                             activeTurnFirstTextMs = (now - refStart).coerceAtLeast(1L)
@@ -883,10 +929,10 @@ object DoubaoSeedRealtimeClient {
                         val out = activeTurnDoneText.ifEmpty { activeResponseText.toString().trim() }
                         activeTurnTextDone.set(true)
                         val dur = (now - refStart).coerceAtLeast(activeTurnFirstTextMs)
-                        val transcript = turnTranscripts[activeTurnId].orEmpty()
+                        val transcript = turnTranscripts[mappedTid].orEmpty()
                         activeTurnDeferred?.let { if (!it.isCompleted) it.complete(true) }
                         DoneSnapshot(
-                            tid = activeTurnId,
+                            tid = mappedTid,
                             out = out,
                             ttft = activeTurnFirstTextMs,
                             totalFromEnd = dur,
@@ -967,22 +1013,24 @@ object DoubaoSeedRealtimeClient {
         foreignLang: ForeignLanguage,
         direction: TranslationDirection,
     ): String {
+        val strictRule = "Each audio turn is an independent literal translation task; even if the speaker repeats the exact same phrase, translate it again literally. " +
+            "Never reply conversationally, never ask clarifying or follow-up questions, never explain; output ONLY the translated text."
         return when (direction) {
             TranslationDirection.AUTO ->
                 "You are a simultaneous bilingual interpreter between Simplified Chinese and ${foreignLang.englishName} (${foreignLang.nativeName}). " +
                     "When the speaker talks in Simplified Chinese, output ONLY the natural, concise ${foreignLang.englishName} (${foreignLang.nativeName}) translation. " +
                     "When the speaker talks in ${foreignLang.englishName} (or any non-Chinese language), output ONLY the natural, concise Simplified Chinese translation. " +
-                    "Never reply conversationally, never ask follow-up questions, never explain; output ONLY the translation."
+                    strictRule
 
             TranslationDirection.FOREIGN_TO_ZH ->
                 "You are a simultaneous interpreter translating ${foreignLang.englishName} (${foreignLang.nativeName}) into Simplified Chinese. " +
                     "Translate everything the speaker says into natural, concise Simplified Chinese. " +
-                    "Never reply conversationally, never ask follow-up questions, never explain; output ONLY the Simplified Chinese translation."
+                    strictRule
 
             TranslationDirection.ZH_TO_FOREIGN ->
                 "You are a simultaneous interpreter translating Simplified Chinese into ${foreignLang.englishName} (${foreignLang.nativeName}). " +
                     "Translate everything the speaker says into natural, concise ${foreignLang.englishName} (${foreignLang.nativeName}). " +
-                    "Never reply conversationally, never ask follow-up questions, never explain; output ONLY the ${foreignLang.englishName} translation."
+                    strictRule
         }
     }
 

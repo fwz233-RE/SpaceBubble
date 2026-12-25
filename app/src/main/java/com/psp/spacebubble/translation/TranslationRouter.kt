@@ -9,13 +9,16 @@ import com.psp.spacebubble.state.TranslationEngine
 import com.psp.spacebubble.state.resolveTurnDirection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
+import java.util.concurrent.TimeUnit
 
 data class TranslationOutcome(
     val translatedText: String,
@@ -29,10 +32,22 @@ data class TranslationOutcome(
  * supporting automatic bidirectional detection as well as explicit forward/reverse locking:
  * 1. On-device offline edge translation (`llama.cpp` GGUF + zero-network phrase table fallback)
  * 2. DeepSeek OpenAI-compatible SSE streaming API (real TTFT measurement, thinking disabled)
- * 3. Volcengine Doubao OpenAI-compatible SSE streaming fallback
+ * 3. Volcengine Doubao OpenAI-compatible SSE streaming fallback (with DeepSeek hot standby when configured with Realtime WS URL)
  */
 object TranslationRouter {
     private const val TAG = "SpaceBubbleTranslate"
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    // Shared HTTP/2 + Keep-Alive pool eliminates per-utterance TCP/TLS cold handshakes
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     suspend fun translate(
         text: String,
@@ -92,18 +107,13 @@ object TranslationRouter {
 
             TranslationEngine.DOUBAO_CLOUD -> {
                 val key = settings.doubaoApiKey.trim()
-                if (key.isEmpty()) {
-                    val fallback = translateOfflineNeuralOrFallback(
-                        text = clean,
-                        translateToZh = translateToZh,
-                        foreignLang = foreignLang,
-                        preferredTier = settings.offlineNmtTier,
-                        onStreamDelta = onStreamDelta,
-                    )
-                    fallback.copy(engineUsedLabel = "${fallback.engineUsedLabel} (未填豆包 Key)")
-                } else {
+                val doubaoUrl = settings.doubaoBaseUrl.trim()
+                val isWsEndpoint = doubaoUrl.startsWith("ws://", ignoreCase = true) ||
+                    doubaoUrl.startsWith("wss://", ignoreCase = true)
+                val dsKey = settings.deepSeekApiKey.trim()
+                if (!isWsEndpoint && key.isNotEmpty() && doubaoUrl.isNotEmpty()) {
                     streamOpenAiCompatible(
-                        url = settings.doubaoBaseUrl,
+                        url = doubaoUrl,
                         apiKey = key,
                         model = settings.doubaoModel,
                         text = clean,
@@ -113,6 +123,28 @@ object TranslationRouter {
                         engineTag = "豆包云端",
                         onStreamDelta = onStreamDelta,
                     )
+                } else if (dsKey.isNotEmpty()) {
+                    streamOpenAiCompatible(
+                        url = settings.deepSeekBaseUrl,
+                        apiKey = dsKey,
+                        model = settings.deepSeekModel,
+                        text = clean,
+                        translateToZh = translateToZh,
+                        foreignLang = foreignLang,
+                        preferredOfflineTier = settings.offlineNmtTier,
+                        engineTag = "DeepSeek 极速互备",
+                        onStreamDelta = onStreamDelta,
+                    )
+                } else {
+                    val fallback = translateOfflineNeuralOrFallback(
+                        text = clean,
+                        translateToZh = translateToZh,
+                        foreignLang = foreignLang,
+                        preferredTier = settings.offlineNmtTier,
+                        onStreamDelta = onStreamDelta,
+                    )
+                    val note = if (key.isEmpty()) "未填豆包 Key" else "豆包离线兜底"
+                    fallback.copy(engineUsedLabel = "${fallback.engineUsedLabel} ($note)")
                 }
             }
         }
@@ -155,17 +187,7 @@ object TranslationRouter {
         var ttft = -1L
         val sb = StringBuilder()
 
-        return try {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 8000
-                readTimeout = 15000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("Authorization", "Bearer $apiKey")
-                setRequestProperty("Accept", "text/event-stream")
-            }
-
+        try {
             val targetInstruction = if (translateToZh) {
                 "Translate the following speech (primarily ${foreignLang.englishName} / ${foreignLang.nativeName}) into natural, concise Simplified Chinese. Output ONLY the Simplified Chinese translation without explanations."
             } else {
@@ -193,56 +215,61 @@ object TranslationRouter {
                 })
             }
 
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(payload.toString())
-                writer.flush()
-            }
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $apiKey")
+                .header("Accept", "text/event-stream")
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
 
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val errBody = conn.errorStream?.bufferedReader()?.readText()?.take(120).orEmpty()
-                Log.w(TAG, "$engineTag HTTP $code: $errBody")
-                val fallback = translateOfflineNeuralOrFallback(
-                    text = text,
-                    translateToZh = translateToZh,
-                    foreignLang = foreignLang,
-                    preferredTier = preferredOfflineTier,
-                    onStreamDelta = onStreamDelta,
-                )
-                return fallback.copy(engineUsedLabel = "端侧兜底 ($engineTag HTTP $code)")
-            }
+            httpClient.newCall(req).execute().use { resp ->
+                val code = resp.code
+                if (!resp.isSuccessful) {
+                    val errBody = resp.body?.string()?.take(120).orEmpty()
+                    Log.w(TAG, "$engineTag HTTP $code: $errBody")
+                    val fallback = translateOfflineNeuralOrFallback(
+                        text = text,
+                        translateToZh = translateToZh,
+                        foreignLang = foreignLang,
+                        preferredTier = preferredOfflineTier,
+                        onStreamDelta = onStreamDelta,
+                    )
+                    return fallback.copy(engineUsedLabel = "端侧兜底 ($engineTag HTTP $code)")
+                }
 
-            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    val trimmed = line!!.trim()
-                    if (!trimmed.startsWith("data:")) continue
-                    val data = trimmed.removePrefix("data:").trim()
-                    if (data == "[DONE]") break
-                    try {
-                        val obj = JSONObject(data)
-                        val choices = obj.optJSONArray("choices") ?: continue
-                        if (choices.length() == 0) continue
-                        val delta = choices.getJSONObject(0).optJSONObject("delta") ?: continue
-                        if (delta.isNull("content")) continue
-                        val token = delta.optString("content", "")
-                        if (token.isNotEmpty()) {
-                            val now = SystemClock.elapsedRealtime() - t0
-                            if (ttft < 0L) ttft = now
-                            sb.append(token)
-                            onStreamDelta(sb.toString(), ttft)
+                val bodyStream = resp.body?.byteStream()
+                    ?: throw IllegalStateException("Empty SSE response body")
+                BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8)).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val trimmed = line!!.trim()
+                        if (!trimmed.startsWith("data:")) continue
+                        val data = trimmed.removePrefix("data:").trim()
+                        if (data == "[DONE]") break
+                        try {
+                            val obj = JSONObject(data)
+                            val choices = obj.optJSONArray("choices") ?: continue
+                            if (choices.length() == 0) continue
+                            val delta = choices.getJSONObject(0).optJSONObject("delta") ?: continue
+                            if (delta.isNull("content")) continue
+                            val token = delta.optString("content", "")
+                            if (token.isNotEmpty()) {
+                                val now = SystemClock.elapsedRealtime() - t0
+                                if (ttft < 0L) ttft = now
+                                sb.append(token)
+                                onStreamDelta(sb.toString(), ttft)
+                            }
+                        } catch (_: Exception) {
                         }
-                    } catch (_: Exception) {
                     }
                 }
             }
-            conn.disconnect()
 
             val total = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
             val finalOutput = sb.toString().trim().ifEmpty {
                 translateOffline(text, translateToZh, foreignLang).translatedText
             }
-            TranslationOutcome(
+            return TranslationOutcome(
                 translatedText = finalOutput,
                 ttftMs = if (ttft > 0L) ttft else total,
                 totalLatencyMs = total,
@@ -257,7 +284,7 @@ object TranslationRouter {
                 preferredTier = preferredOfflineTier,
                 onStreamDelta = onStreamDelta,
             )
-            fallback.copy(engineUsedLabel = "端侧兜底 (离线/${e.javaClass.simpleName})")
+            return fallback.copy(engineUsedLabel = "端侧兜底 (离线/${e.javaClass.simpleName})")
         }
     }
 

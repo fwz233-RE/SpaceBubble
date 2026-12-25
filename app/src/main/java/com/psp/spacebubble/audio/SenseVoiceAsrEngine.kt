@@ -128,9 +128,9 @@ object SenseVoiceAsrEngine {
                         ),
                         enableEndpoint = true,
                         endpointConfig = EndpointConfig(
-                            rule1 = EndpointRule(false, 2.4f, 0.0f),
-                            rule2 = EndpointRule(true, 0.8f, 0.0f),
-                            rule3 = EndpointRule(false, 0.0f, 15.0f),
+                            rule1 = EndpointRule(false, 1.4f, 0.0f),
+                            rule2 = EndpointRule(true, 0.48f, 0.0f),
+                            rule3 = EndpointRule(false, 0.0f, 10.0f),
                         ),
                         decodingMethod = "greedy_search",
                     )
@@ -175,9 +175,9 @@ object SenseVoiceAsrEngine {
                         ),
                         enableEndpoint = true,
                         endpointConfig = EndpointConfig(
-                            rule1 = EndpointRule(false, 2.4f, 0.0f),
-                            rule2 = EndpointRule(true, 0.8f, 0.0f),
-                            rule3 = EndpointRule(false, 0.0f, 15.0f),
+                            rule1 = EndpointRule(false, 1.4f, 0.0f),
+                            rule2 = EndpointRule(true, 0.48f, 0.0f),
+                            rule3 = EndpointRule(false, 0.0f, 10.0f),
                         ),
                         decodingMethod = "greedy_search",
                     )
@@ -561,9 +561,11 @@ object SenseVoiceAsrEngine {
     ) {
         val chunk = ShortArray(1600) // 100ms chunks
         val floats = FloatArray(chunk.size)
+        val tailPad240ms = FloatArray(SAMPLE_RATE / 4)
         val stream = rec.createStream()
         var lastPartial = ""
         var segmentDecodeMs = 0L
+        var trailingQuietChunks = 0
 
         try {
             recorder.startRecording()
@@ -573,8 +575,9 @@ object SenseVoiceAsrEngine {
                 val read = recorder.read(chunk, 0, chunk.size)
                 if (read <= 0) continue
 
+                val rawRms = computeRms(chunk, read)
                 if (isFarFieldHeadset) {
-                    applyFarFieldGentleGain(chunk, read)
+                    applyFarFieldGentleGain(chunk, read, rawRms)
                 }
                 val slice = if (read == floats.size) floats else FloatArray(read)
                 for (i in 0 until read) {
@@ -587,9 +590,16 @@ object SenseVoiceAsrEngine {
                     rec.decode(stream)
                 }
                 val chunkCost = SystemClock.elapsedRealtime() - t0
-                val text = cleanZipformerText(rec.getResult(stream).text)
+                var text = cleanZipformerText(rec.getResult(stream).text)
                 if (text.isNotEmpty()) {
                     segmentDecodeMs += chunkCost
+                    if (rawRms < 0.0085) {
+                        trailingQuietChunks++
+                    } else {
+                        trailingQuietChunks = 0
+                    }
+                } else {
+                    trailingQuietChunks = 0
                 }
 
                 if (text.isNotEmpty() && text != lastPartial) {
@@ -597,11 +607,23 @@ object SenseVoiceAsrEngine {
                     onPartial?.invoke(text, normalizeLang("", text))
                 }
 
-                if (rec.isEndpoint(stream)) {
+                val neuralEndpoint = rec.isEndpoint(stream)
+                val fastSilenceEndpoint = !neuralEndpoint && text.isNotBlank() && trailingQuietChunks >= 5
+                if (neuralEndpoint || fastSilenceEndpoint) {
+                    var flushCost = 0L
+                    if (fastSilenceEndpoint) {
+                        val f0 = SystemClock.elapsedRealtime()
+                        stream.acceptWaveform(tailPad240ms, SAMPLE_RATE)
+                        while (rec.isReady(stream)) {
+                            rec.decode(stream)
+                        }
+                        text = cleanZipformerText(rec.getResult(stream).text).ifEmpty { text }
+                        flushCost = SystemClock.elapsedRealtime() - f0
+                    }
                     if (text.isNotBlank()) {
-                        val tailMs = chunkCost.coerceAtLeast(1L)
+                        val tailMs = (chunkCost + flushCost).coerceAtLeast(1L)
                         val lang = normalizeLang("", text)
-                        Log.i(TAG, "ZipformerStream live endpoint (tailMs=${tailMs}ms, lang=$lang): $text")
+                        Log.i(TAG, "ZipformerStream live endpoint (fast=$fastSilenceEndpoint, tailMs=${tailMs}ms, lang=$lang): $text")
                         onUtterance(
                             AsrResult(
                                 text = text,
@@ -616,6 +638,7 @@ object SenseVoiceAsrEngine {
                     rec.reset(stream)
                     lastPartial = ""
                     segmentDecodeMs = 0L
+                    trailingQuietChunks = 0
                 }
             }
         } catch (e: Exception) {
@@ -664,6 +687,12 @@ object SenseVoiceAsrEngine {
 
             val chunkShorts = ShortArray(1600) // 100ms @ 16kHz
             val byteBuf = ByteBuffer.allocate(chunkShorts.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+            val preRoll = ArrayDeque<ByteArray>(2) // 200ms speech-onset pre-roll so first syllable is never clipped
+            val cleanZero100ms = ByteArray(chunkShorts.size * 2)
+            val cleanZero20ms = ByteArray(640)
+            var inSpeechWindow = false
+            var postSpeechSilenceSent = 0
+            var idleChunksSinceKeepalive = 0
 
             try {
                 recorder.startRecording()
@@ -671,14 +700,46 @@ object SenseVoiceAsrEngine {
                 while (isActive) {
                     val read = recorder.read(chunkShorts, 0, chunkShorts.size)
                     if (read <= 0) continue
+                    val rawRms = computeRms(chunkShorts, read)
                     if (!isEmu) {
-                        applyFarFieldGentleGain(chunkShorts, read)
+                        applyFarFieldGentleGain(chunkShorts, read, rawRms)
                     }
                     byteBuf.clear()
                     for (i in 0 until read) {
                         byteBuf.putShort(chunkShorts[i])
                     }
-                    onChunk100ms(byteBuf.array().copyOf(read * 2))
+                    val frameBytes = byteBuf.array().copyOf(read * 2)
+
+                    if (rawRms >= 0.0095) {
+                        if (!inSpeechWindow) {
+                            while (preRoll.isNotEmpty()) {
+                                onChunk100ms(preRoll.removeFirst())
+                            }
+                            inSpeechWindow = true
+                        }
+                        postSpeechSilenceSent = 0
+                        idleChunksSinceKeepalive = 0
+                        onChunk100ms(frameBytes)
+                    } else if (inSpeechWindow) {
+                        // Send 700ms of crisp digital silence so server VAD finishes the sentence cleanly
+                        // without room-noise tail triggering phantom conversational follow-up turns
+                        postSpeechSilenceSent++
+                        val zeroFrame = if (read * 2 == cleanZero100ms.size) cleanZero100ms else ByteArray(read * 2)
+                        onChunk100ms(zeroFrame)
+                        if (postSpeechSilenceSent >= 7) {
+                            inSpeechWindow = false
+                            postSpeechSilenceSent = 0
+                            preRoll.clear()
+                        }
+                    } else {
+                        if (preRoll.size >= 2) preRoll.removeFirst()
+                        preRoll.addLast(frameBytes)
+                        idleChunksSinceKeepalive++
+                        if (idleChunksSinceKeepalive >= 25) {
+                            idleChunksSinceKeepalive = 0
+                            onChunk100ms(cleanZero20ms)
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Live 100ms PCM stream ended", e)
@@ -737,23 +798,35 @@ object SenseVoiceAsrEngine {
         return null to "无可用麦克风"
     }
 
-    /**
-     * Soft far-field automatic gain boost for outward headset array capture (1.5-2.5m conversational
-     * distance) so quiet far-field speech stays crisp without clipping close speakers.
-     */
-    private fun applyFarFieldGentleGain(samples: ShortArray, count: Int) {
-        if (count <= 0) return
+    private fun computeRms(samples: ShortArray, count: Int): Double {
+        if (count <= 0) return 0.0
         var sumSq = 0.0
         for (i in 0 until count) {
             val norm = samples[i] / 32768.0
             sumSq += norm * norm
         }
-        val rms = sqrt(sumSq / count)
-        if (rms in 0.0035..0.075) {
-            val gain = 1.55f
+        return sqrt(sumSq / count)
+    }
+
+    /**
+     * Soft far-field automatic gain boost for actual speech (1.5-2.5m conversational distance)
+     * while attenuating quiet ambient room static so silence endpointing stays sub-0.5s crisp.
+     */
+    private fun applyFarFieldGentleGain(
+        samples: ShortArray,
+        count: Int,
+        precomputedRms: Double = computeRms(samples, count),
+    ) {
+        if (count <= 0) return
+        if (precomputedRms in 0.014..0.080) {
+            val gain = 1.45f
             for (i in 0 until count) {
                 val boosted = (samples[i] * gain).toInt().coerceIn(-32767, 32767)
                 samples[i] = boosted.toShort()
+            }
+        } else if (precomputedRms < 0.0075) {
+            for (i in 0 until count) {
+                samples[i] = (samples[i] * 0.35f).toInt().toShort()
             }
         }
     }

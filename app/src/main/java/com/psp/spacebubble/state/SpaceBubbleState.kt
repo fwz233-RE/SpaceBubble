@@ -161,6 +161,55 @@ fun detectUtteranceLangCode(
     }
 }
 
+private const val CHINESE_GRAMMAR_MARKERS =
+    "的了是在我有你他她它这那不吗呢吧啊就都和与要把被让给对说看听想能会好很真太请您谢咱啥咋们个没也还"
+
+/**
+ * When the user explicitly locks single-direction translation (e.g. "仅 英→中" so the headset only
+ * translates the person across from them and ignores the wearer's own loud near-field Chinese speech),
+ * returns true if [text] is clearly in the target/own language and should be filtered out.
+ */
+fun shouldFilterOwnVoiceForLockedDirection(
+    text: String,
+    foreignLang: ForeignLanguage,
+    direction: TranslationDirection,
+): Boolean {
+    if (direction == TranslationDirection.AUTO) return false
+    val clean = text.trim()
+    if (clean.isEmpty()) return false
+
+    var kana = 0
+    var hangul = 0
+    var hanzi = 0
+    var latin = 0
+    for (ch in clean) {
+        val code = ch.code
+        when {
+            code in 0x3040..0x30FF || code in 0x31F0..0x31FF -> kana++
+            code in 0xAC00..0xD7AF || code in 0x1100..0x11FF || code in 0x3130..0x318F -> hangul++
+            code in 0x4E00..0x9FFF -> hanzi++
+            ch in 'a'..'z' || ch in 'A'..'Z' || code in 0x00C0..0x024F -> latin++
+        }
+    }
+
+    return when (direction) {
+        TranslationDirection.FOREIGN_TO_ZH -> {
+            // Locked to Foreign -> Chinese: filter out wearer's own Chinese speech
+            if (foreignLang == ForeignLanguage.JAPANESE) {
+                kana == 0 && hangul == 0 && latin == 0 && hanzi >= 2 &&
+                    clean.any { it in CHINESE_GRAMMAR_MARKERS }
+            } else {
+                hanzi >= 1 && kana == 0 && hangul == 0 && (latin == 0 || hanzi > latin)
+            }
+        }
+        TranslationDirection.ZH_TO_FOREIGN -> {
+            // Locked to Chinese -> Foreign: filter out pure foreign-language speech
+            hanzi == 0 && (latin >= 3 || kana >= 2 || hangul >= 2)
+        }
+        TranslationDirection.AUTO -> false
+    }
+}
+
 enum class OfflineNmtTier(
     val shortLabel: String,
     val titleLabel: String,
@@ -373,10 +422,18 @@ object SpaceBubbleStore {
                 TranslationDirection.FOREIGN_TO_ZH -> SpeakerId.ALEX_EN
                 TranslationDirection.AUTO -> current.activeSpeaker
             }
+            val banner = when (direction) {
+                TranslationDirection.FOREIGN_TO_ZH ->
+                    "已锁定「仅 ${lang.zhName}→中文」· 自动忽略佩戴者自己的中文说话声"
+                TranslationDirection.ZH_TO_FOREIGN ->
+                    "已锁定「仅 中文→${lang.zhName}」· 自动忽略纯外语环境声"
+                TranslationDirection.AUTO ->
+                    "翻译方向已设为：${direction.chipLabel(lang)}"
+            }
             current.copy(
                 activeSpeaker = previewSpeaker,
                 apiSettings = updatedSettings,
-                statusBanner = "翻译方向已设为：${direction.chipLabel(lang)}",
+                statusBanner = banner,
             )
         }
     }
@@ -595,6 +652,22 @@ object SpaceBubbleStore {
 
     fun updateStatusBanner(text: String) {
         _state.update { it.copy(statusBanner = text) }
+    }
+
+    fun discardProvisionalBubble(id: Long, banner: String) {
+        _state.update { current ->
+            val remaining = current.history.filterNot { it.id == id }
+            val nextActive = if (current.activeBubble?.id == id) {
+                remaining.firstOrNull()
+            } else {
+                current.activeBubble
+            }
+            current.copy(
+                activeBubble = nextActive,
+                history = remaining,
+                statusBanner = banner,
+            )
+        }
     }
 }
 
