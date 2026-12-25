@@ -51,8 +51,10 @@ import com.psp.spacebubble.state.ApiConfigStore
 import com.psp.spacebubble.state.BubbleMessage
 import com.psp.spacebubble.state.DeepSeekAsrSource
 import com.psp.spacebubble.state.DepthPreset
+import com.psp.spacebubble.state.ForeignLanguage
 import com.psp.spacebubble.state.OfflineNmtTier
 import com.psp.spacebubble.state.SpaceBubbleStore
+import com.psp.spacebubble.state.TranslationDirection
 import com.psp.spacebubble.state.TranslationEngine
 import com.psp.spacebubble.translation.LocalLlamaTranslator
 import kotlinx.coroutines.launch
@@ -62,9 +64,9 @@ const val CONSOLE_WINDOW_ID = "TranscriptConsole"
 const val CONSOLE_WINDOW_TAG = "main"
 
 /**
- * Google Material 3 Two-Pane Spatial Console Window (independent WindowContainer).
- * Left pane: Bilingual conversation transcript stream (Google Messages aesthetic).
- * Right pane: Cloud API configuration (masked local storage) & 3D spatial simulation lab controls.
+ * Two-Pane Spatial Console Window (independent WindowContainer).
+ * Left pane: Multilingual conversation transcript stream.
+ * Right pane: Target language & forward/reverse selector, Cloud/Edge model configuration, and 3D spatial tracking controls.
  */
 @Composable
 fun TranscriptConsoleWindow() {
@@ -76,6 +78,8 @@ fun TranscriptConsoleWindow() {
     var trialFeedback by remember { mutableStateOf("") }
     val tokens = GoogleSpatialTheme.forSpeaker(state.activeSpeaker)
     val pillShape = RoundedCornerShape(999.dp)
+    val activeLang = state.apiSettings.foreignLanguage
+    val activeDir = state.apiSettings.translationDirection
 
     DisposableEffect(Unit) {
         SpaceBubbleStore.setConsoleWindowOpen(true)
@@ -91,7 +95,7 @@ fun TranscriptConsoleWindow() {
             .padding(26.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        // Top Material 3 App Bar
+        // Top App Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -125,7 +129,22 @@ fun TranscriptConsoleWindow() {
                     text = state.statusBanner,
                     style = PicoTheme.typography.bodySmall.copy(fontSize = 13.sp),
                     color = tokens.onSurfaceMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (state.isBubbleDismissed && (state.isListeningMic || state.activeBubble != null)) {
+                Button(
+                    onClick = { SpaceBubbleStore.restoreBubble() },
+                    size = ButtonDefaults.Small,
+                    shape = pillShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = tokens.secondaryContainer,
+                        contentColor = tokens.onSecondaryContainer,
+                    ),
+                ) {
+                    Text("显示气泡")
+                }
             }
             Button(
                 onClick = { navigator.closeWindowContainer(CONSOLE_WINDOW_ID, CONSOLE_WINDOW_TAG) },
@@ -140,17 +159,17 @@ fun TranscriptConsoleWindow() {
             }
         }
 
-        // Material 3 Adaptive Two-Pane Body
+        // Adaptive Two-Pane Body
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
             horizontalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            // LEFT PANE: Bilingual Conversation Stream
+            // LEFT PANE: Multilingual Conversation Stream
             Column(
                 modifier = Modifier
-                    .weight(1.15f)
+                    .weight(1.12f)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(26.dp))
                     .background(tokens.surfaceContainerLow)
@@ -164,38 +183,149 @@ fun TranscriptConsoleWindow() {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "双语会话流",
+                        text = "多语种会话流",
                         style = PicoTheme.typography.titleSmall.copy(fontSize = 16.sp),
                         fontWeight = FontWeight.SemiBold,
                         color = tokens.onSurface,
                     )
                     Text(
-                        text = "${state.history.size} 条记录",
+                        text = "${activeDir.chipLabel(activeLang)} · ${state.history.size} 条记录",
                         style = PicoTheme.typography.labelSmall,
                         color = tokens.onSurfaceMuted,
                     )
                 }
 
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    items(state.history, key = { it.id }) { item ->
-                        M3TranscriptMessageCard(item)
+                if (state.history.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(tokens.surfaceContainer)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "等待实时同传对话",
+                                style = PicoTheme.typography.titleSmall.copy(fontSize = 17.sp),
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.onSurface,
+                            )
+                            Text(
+                                text = "点击底部控制栏「实时同传」即可开启收音；右侧可自由选择英语、日语、韩语、法语、德语、西语及自动双向 / 正反向锁定。",
+                                style = PicoTheme.typography.bodySmall.copy(fontSize = 14.sp),
+                                color = tokens.onSurfaceVariant,
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(state.history, key = { it.id }) { item ->
+                            M3TranscriptMessageCard(item)
+                        }
                     }
                 }
             }
 
-            // RIGHT PANE: Cloud API Keys + On-Device llama.cpp GGUF + 3D Spatial Tracking Controls
+            // RIGHT PANE: Language & Direction + Cloud/Edge Models + 3D Tracking
             Column(
                 modifier = Modifier
-                    .width(356.dp)
+                    .width(368.dp)
                     .fillMaxHeight()
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                // Card 0: Target Foreign Language & Forward/Reverse Direction Selector
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(tokens.surfaceContainerLow)
+                        .border(1.dp, tokens.glassRim, RoundedCornerShape(26.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "同传语种与正反向",
+                            style = PicoTheme.typography.titleSmall.copy(fontSize = 16.sp),
+                            fontWeight = FontWeight.SemiBold,
+                            color = tokens.onSurface,
+                        )
+                        Text(
+                            text = "中 ↔ ${activeLang.zhName}",
+                            style = PicoTheme.typography.labelSmall,
+                            color = tokens.primary,
+                        )
+                    }
+
+                    Text(
+                        text = "目标外语（与简体中文互译）",
+                        style = PicoTheme.typography.labelSmall,
+                        color = tokens.onSurfaceVariant,
+                    )
+                    val allLangs = ForeignLanguage.entries
+                    listOf(allLangs.subList(0, 3), allLangs.subList(3, 6)).forEach { rowLangs ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            rowLangs.forEach { lang ->
+                                val selected = activeLang == lang
+                                ButtonChip(
+                                    label = { Text("${lang.zhName} ${lang.badgeCode}") },
+                                    onClick = {
+                                        SpaceBubbleStore.selectForeignLanguage(lang)
+                                        ApiConfigStore.save(
+                                            context,
+                                            SpaceBubbleStore.state.value.apiSettings,
+                                        )
+                                    },
+                                    colors = ChipsDefaults.chipColors(
+                                        backgroundColor = if (selected) tokens.primaryContainer else tokens.surfaceContainer,
+                                        contentColor = if (selected) tokens.onPrimaryContainer else tokens.onSurfaceVariant,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "翻译方向（自动识别双向 / 手动锁定单向防串音）",
+                        style = PicoTheme.typography.labelSmall,
+                        color = tokens.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TranslationDirection.entries.forEach { dir ->
+                            val selected = activeDir == dir
+                            ButtonChip(
+                                label = { Text(dir.chipLabel(activeLang)) },
+                                onClick = {
+                                    SpaceBubbleStore.selectTranslationDirection(dir)
+                                    ApiConfigStore.save(
+                                        context,
+                                        SpaceBubbleStore.state.value.apiSettings,
+                                    )
+                                },
+                                colors = ChipsDefaults.chipColors(
+                                    backgroundColor = if (selected) tokens.primaryContainer else tokens.surfaceContainer,
+                                    contentColor = if (selected) tokens.onPrimaryContainer else tokens.onSurfaceVariant,
+                                ),
+                            )
+                        }
+                    }
+                }
+
                 // Card A: Cloud API Keys + DeepSeek ASR Source + Offline llama.cpp Dual-Tier NMT
                 Column(
                     modifier = Modifier
@@ -255,7 +385,7 @@ fun TranscriptConsoleWindow() {
                                                     SpaceBubbleStore.selectEngine(TranslationEngine.DOUBAO_CLOUD)
                                                 }
                                                 SpaceBubbleStore.updateStatusBanner(filled.bannerMessage)
-                                                trialFeedback = "已自动填入两个测试 API Key，可直接正常使用云端实时同传"
+                                                trialFeedback = "已自动填入两个测试 API Key，支持多语种云端实时同传"
                                             }.onFailure { err ->
                                                 val isNonPico = err.message == "NON_PICO_DEVICE"
                                                 trialFeedback = if (isNonPico) {
@@ -288,7 +418,7 @@ fun TranscriptConsoleWindow() {
                             text = if (trialFeedback.isNotEmpty()) {
                                 trialFeedback
                             } else if (bothTrialReady) {
-                                "本作品提供大赛评审专用测试 API，双通道密钥均已配置，点击底部「实时同传」即可正常使用。"
+                                "本作品提供大赛评审专用测试 API，双通道密钥均已配置，支持英/日/韩/法/德/西多语种实时同传。"
                             } else {
                                 "本作品提供大赛评审专用测试 API，点击上方按钮即可自动填入 DeepSeek 与豆包密钥并正常使用。"
                             },
@@ -326,9 +456,9 @@ fun TranscriptConsoleWindow() {
                         val activeAsr = state.apiSettings.deepSeekAsrSource
                         val asrHint = when (activeAsr) {
                             DeepSeekAsrSource.CLOUD_STREAMING ->
-                                if (dbReady) "豆包云端实时流式 ASR → DeepSeek" else "未填豆包 Key，自动回退内置 Zipformer"
+                                if (dbReady) "豆包多语种云端流式 ASR → DeepSeek" else "未填豆包 Key，自动回退内置 Zipformer"
                             DeepSeekAsrSource.LOCAL_ZIPFORMER ->
-                                "内置 Zipformer Small (47MB) → DeepSeek"
+                                "内置 Zipformer Small (仅中/英语音) → DeepSeek"
                         }
                         Text(
                             text = "DeepSeek ASR 来源 · $asrHint",
@@ -373,7 +503,7 @@ fun TranscriptConsoleWindow() {
                             },
                             modifier = Modifier.fillMaxWidth(),
                             visualTransformation = PasswordVisualTransformation(),
-                            placeholder = { Text("输入豆包 Key（同步支持云端流式 ASR）") },
+                            placeholder = { Text("输入豆包 Key（同步支持多语种云端流式 ASR）") },
                             colors = TextFieldDefaults.textFieldColors(
                                 backgroundColor = tokens.surfaceContainer,
                                 focusedColor = tokens.surfaceContainerHigh,
@@ -440,7 +570,7 @@ fun TranscriptConsoleWindow() {
                     }
                 }
 
-                // Card B: 3D Tracking & Simulator Controls (neatly tucked away from main AR FOV)
+                // Card B: 3D Tracking & Spatial Permissions
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -575,7 +705,7 @@ private fun M3TranscriptMessageCard(item: BubbleMessage) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "${item.speaker.displayName} · ${item.speaker.directionTag}",
+                text = "${item.roleLabel} · ${item.directionLabel}",
                 style = PicoTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = cardTokens.primary,

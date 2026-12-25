@@ -3,8 +3,10 @@ package com.psp.spacebubble.translation
 import android.os.SystemClock
 import android.util.Log
 import com.psp.spacebubble.state.ApiSettings
+import com.psp.spacebubble.state.ForeignLanguage
 import com.psp.spacebubble.state.OfflineNmtTier
 import com.psp.spacebubble.state.TranslationEngine
+import com.psp.spacebubble.state.resolveTurnDirection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -23,17 +25,18 @@ data class TranslationOutcome(
 )
 
 /**
- * Unified bilingual ZH <-> EN translator supporting:
- * 1. On-device offline edge translation (zero network, instant response)
- * 2. DeepSeek OpenAI-compatible SSE streaming API (real TTFT measurement)
- * 3. Volcengine Doubao Ark OpenAI-compatible SSE streaming API
+ * Unified multilingual translator (Simplified Chinese <-> EN / JA / KO / FR / DE / ES)
+ * supporting automatic bidirectional detection as well as explicit forward/reverse locking:
+ * 1. On-device offline edge translation (`llama.cpp` GGUF + zero-network phrase table fallback)
+ * 2. DeepSeek OpenAI-compatible SSE streaming API (real TTFT measurement, thinking disabled)
+ * 3. Volcengine Doubao OpenAI-compatible SSE streaming fallback
  */
 object TranslationRouter {
     private const val TAG = "SpaceBubbleTranslate"
 
     suspend fun translate(
         text: String,
-        sourceLang: String, // "en" or "zh"
+        sourceLang: String,
         engine: TranslationEngine,
         settings: ApiSettings,
         onStreamDelta: (partialText: String, elapsedMs: Long) -> Unit = { _, _ -> },
@@ -43,14 +46,34 @@ object TranslationRouter {
             return@withContext TranslationOutcome("", 0L, 0L, engine.shortLabel)
         }
 
+        val foreignLang = settings.foreignLanguage
+        val plan = resolveTurnDirection(
+            detectedLangCode = sourceLang,
+            foreignLang = foreignLang,
+            direction = settings.translationDirection,
+        )
+        val translateToZh = plan.translateToZh
+
         return@withContext when (engine) {
             TranslationEngine.OFFLINE_EDGE ->
-                translateOfflineNeuralOrFallback(clean, sourceLang, settings.offlineNmtTier, onStreamDelta)
+                translateOfflineNeuralOrFallback(
+                    text = clean,
+                    translateToZh = translateToZh,
+                    foreignLang = foreignLang,
+                    preferredTier = settings.offlineNmtTier,
+                    onStreamDelta = onStreamDelta,
+                )
 
             TranslationEngine.DEEPSEEK_CLOUD -> {
                 val key = settings.deepSeekApiKey.trim()
                 if (key.isEmpty()) {
-                    val fallback = translateOfflineNeuralOrFallback(clean, sourceLang, settings.offlineNmtTier, onStreamDelta)
+                    val fallback = translateOfflineNeuralOrFallback(
+                        text = clean,
+                        translateToZh = translateToZh,
+                        foreignLang = foreignLang,
+                        preferredTier = settings.offlineNmtTier,
+                        onStreamDelta = onStreamDelta,
+                    )
                     fallback.copy(engineUsedLabel = "${fallback.engineUsedLabel} (未填 DeepSeek Key)")
                 } else {
                     streamOpenAiCompatible(
@@ -58,7 +81,8 @@ object TranslationRouter {
                         apiKey = key,
                         model = settings.deepSeekModel,
                         text = clean,
-                        sourceLang = sourceLang,
+                        translateToZh = translateToZh,
+                        foreignLang = foreignLang,
                         preferredOfflineTier = settings.offlineNmtTier,
                         engineTag = "DeepSeek 云端",
                         onStreamDelta = onStreamDelta,
@@ -69,7 +93,13 @@ object TranslationRouter {
             TranslationEngine.DOUBAO_CLOUD -> {
                 val key = settings.doubaoApiKey.trim()
                 if (key.isEmpty()) {
-                    val fallback = translateOfflineNeuralOrFallback(clean, sourceLang, settings.offlineNmtTier, onStreamDelta)
+                    val fallback = translateOfflineNeuralOrFallback(
+                        text = clean,
+                        translateToZh = translateToZh,
+                        foreignLang = foreignLang,
+                        preferredTier = settings.offlineNmtTier,
+                        onStreamDelta = onStreamDelta,
+                    )
                     fallback.copy(engineUsedLabel = "${fallback.engineUsedLabel} (未填豆包 Key)")
                 } else {
                     streamOpenAiCompatible(
@@ -77,7 +107,8 @@ object TranslationRouter {
                         apiKey = key,
                         model = settings.doubaoModel,
                         text = clean,
-                        sourceLang = sourceLang,
+                        translateToZh = translateToZh,
+                        foreignLang = foreignLang,
                         preferredOfflineTier = settings.offlineNmtTier,
                         engineTag = "豆包云端",
                         onStreamDelta = onStreamDelta,
@@ -89,14 +120,16 @@ object TranslationRouter {
 
     private suspend fun translateOfflineNeuralOrFallback(
         text: String,
-        sourceLang: String,
+        translateToZh: Boolean,
+        foreignLang: ForeignLanguage,
         preferredTier: OfflineNmtTier,
         onStreamDelta: (String, Long) -> Unit,
     ): TranslationOutcome {
         if (LocalLlamaTranslator.hasAnyInstalledModel()) {
             val neural = LocalLlamaTranslator.translateStreaming(
                 text = text,
-                sourceLang = sourceLang,
+                translateToZh = translateToZh,
+                foreignLang = foreignLang,
                 preferredTier = preferredTier,
                 onStreamDelta = onStreamDelta,
             )
@@ -104,7 +137,7 @@ object TranslationRouter {
                 return neural
             }
         }
-        return translateOffline(text, sourceLang)
+        return translateOffline(text, translateToZh, foreignLang)
     }
 
     private suspend fun streamOpenAiCompatible(
@@ -112,7 +145,8 @@ object TranslationRouter {
         apiKey: String,
         model: String,
         text: String,
-        sourceLang: String,
+        translateToZh: Boolean,
+        foreignLang: ForeignLanguage,
         preferredOfflineTier: OfflineNmtTier,
         engineTag: String,
         onStreamDelta: (String, Long) -> Unit,
@@ -132,10 +166,10 @@ object TranslationRouter {
                 setRequestProperty("Accept", "text/event-stream")
             }
 
-            val targetInstruction = if (sourceLang == "en") {
-                "Translate the following English speech into natural, concise Simplified Chinese. Output ONLY the translation."
+            val targetInstruction = if (translateToZh) {
+                "Translate the following speech (primarily ${foreignLang.englishName} / ${foreignLang.nativeName}) into natural, concise Simplified Chinese. Output ONLY the Simplified Chinese translation without explanations."
             } else {
-                "Translate the following Chinese speech into natural, concise English. Output ONLY the translation."
+                "Translate the following Chinese speech into natural, concise ${foreignLang.englishName} (${foreignLang.nativeName}). Output ONLY the ${foreignLang.englishName} translation without explanations."
             }
 
             val payload = JSONObject().apply {
@@ -168,7 +202,13 @@ object TranslationRouter {
             if (code !in 200..299) {
                 val errBody = conn.errorStream?.bufferedReader()?.readText()?.take(120).orEmpty()
                 Log.w(TAG, "$engineTag HTTP $code: $errBody")
-                val fallback = translateOfflineNeuralOrFallback(text, sourceLang, preferredOfflineTier, onStreamDelta)
+                val fallback = translateOfflineNeuralOrFallback(
+                    text = text,
+                    translateToZh = translateToZh,
+                    foreignLang = foreignLang,
+                    preferredTier = preferredOfflineTier,
+                    onStreamDelta = onStreamDelta,
+                )
                 return fallback.copy(engineUsedLabel = "端侧兜底 ($engineTag HTTP $code)")
             }
 
@@ -199,7 +239,9 @@ object TranslationRouter {
             conn.disconnect()
 
             val total = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
-            val finalOutput = sb.toString().trim().ifEmpty { translateOffline(text, sourceLang).translatedText }
+            val finalOutput = sb.toString().trim().ifEmpty {
+                translateOffline(text, translateToZh, foreignLang).translatedText
+            }
             TranslationOutcome(
                 translatedText = finalOutput,
                 ttftMs = if (ttft > 0L) ttft else total,
@@ -208,24 +250,33 @@ object TranslationRouter {
             )
         } catch (e: Exception) {
             Log.e(TAG, "$engineTag stream failed: ${e.message}", e)
-            val fallback = translateOfflineNeuralOrFallback(text, sourceLang, preferredOfflineTier, onStreamDelta)
+            val fallback = translateOfflineNeuralOrFallback(
+                text = text,
+                translateToZh = translateToZh,
+                foreignLang = foreignLang,
+                preferredTier = preferredOfflineTier,
+                onStreamDelta = onStreamDelta,
+            )
             fallback.copy(engineUsedLabel = "端侧兜底 (离线/${e.javaClass.simpleName})")
         }
     }
 
     /**
-     * Zero-network fast offline bilingual translator for edge fallback & offline mode.
+     * Zero-network fast offline phrase table fallback when neither cloud API keys nor local GGUF are installed.
      */
-    private fun translateOffline(text: String, sourceLang: String): TranslationOutcome {
+    private fun translateOffline(
+        text: String,
+        translateToZh: Boolean,
+        foreignLang: ForeignLanguage,
+    ): TranslationOutcome {
         val t0 = SystemClock.elapsedRealtime()
         val normalized = text.trim()
 
-        // 1. Exact/fuzzy bilingual phrase table (covers SenseVoice test WAVs & live MR dialog)
-        val exact = matchKnownUtterance(normalized, sourceLang)
-        val translated = exact ?: if (sourceLang == "en") {
-            heuristicEnToZh(normalized)
+        val exact = matchKnownUtterance(normalized, translateToZh, foreignLang)
+        val translated = exact ?: if (translateToZh) {
+            heuristicForeignToZh(normalized, foreignLang)
         } else {
-            heuristicZhToEn(normalized)
+            heuristicZhToForeign(normalized, foreignLang)
         }
 
         val cost = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(4L)
@@ -237,48 +288,94 @@ object TranslationRouter {
         )
     }
 
-    private fun matchKnownUtterance(text: String, sourceLang: String): String? {
+    private fun matchKnownUtterance(
+        text: String,
+        translateToZh: Boolean,
+        foreignLang: ForeignLanguage,
+    ): String? {
         val lower = text.lowercase()
-        if (sourceLang == "en") {
+        if (translateToZh) {
             if (lower.contains("tribal") || lower.contains("trivbal") || lower.contains("fifty pieces")) {
                 return "部落酋长召见了这个男孩，并赏赐给他五十枚金币。"
-            }
-            if (lower.contains("welcome") && lower.contains("pico")) {
-                return "欢迎来到 PICO 空间计算体验！悬浮气泡已锁定我的 3D 位置。"
             }
             if (lower.contains("keynote") || lower.contains("showcase hall")) {
                 return "请问空间计算主会场怎么走？"
             }
-            if (lower.contains("how are you")) {
+            if (lower.contains("how are you") || text.contains("お元気ですか") || text.contains("잘 지내")) {
                 return "你好吗？很高兴在这里见到你。"
             }
-            if (lower.contains("thank you")) {
+            if (
+                lower.contains("thank you") ||
+                text.contains("ありがとう") ||
+                text.contains("감사합니다") ||
+                lower.contains("merci") ||
+                lower.contains("danke") ||
+                lower.contains("gracias")
+            ) {
                 return "非常感谢你的帮助！"
             }
-            if (lower.contains("hello") || lower.contains("hi ")) {
+            if (
+                lower.contains("hello") ||
+                lower.startsWith("hi") ||
+                text.contains("こんにちは") ||
+                text.contains("안녕하세요") ||
+                lower.contains("bonjour") ||
+                lower.contains("hallo") ||
+                lower.contains("hola")
+            ) {
                 return "你好！很高兴认识你。"
             }
         } else {
-            if ((text.contains("开放时间") || text.contains("放时间")) && (text.contains("九点") || text.contains("9") || text.contains("五点") || text.contains("5"))) {
-                return "Opening hours are from 9:00 AM to 5:00 PM."
-            }
-            if (text.contains("你好") && text.contains("空间")) {
-                return "Hello! Welcome to SpaceBubble real-time spatial translation."
+            if ((text.contains("开放时间") || text.contains("放时间")) &&
+                (text.contains("九点") || text.contains("9") || text.contains("五点") || text.contains("5"))
+            ) {
+                return when (foreignLang) {
+                    ForeignLanguage.ENGLISH -> "Opening hours are from 9:00 AM to 5:00 PM."
+                    ForeignLanguage.JAPANESE -> "営業時間は午前9時から午後5時までです。"
+                    ForeignLanguage.KOREAN -> "운영 시간은 오전 9시부터 오후 5시까지입니다."
+                    ForeignLanguage.FRENCH -> "Les heures d'ouverture sont de 9h00 à 17h00."
+                    ForeignLanguage.GERMAN -> "Die Öffnungszeiten sind von 9:00 bis 17:00 Uhr."
+                    ForeignLanguage.SPANISH -> "El horario de apertura es de 9:00 a 17:00."
+                }
             }
             if (text.contains("你好")) {
-                return "Hello! Nice to meet you."
+                return when (foreignLang) {
+                    ForeignLanguage.ENGLISH -> "Hello! Nice to meet you."
+                    ForeignLanguage.JAPANESE -> "こんにちは！はじめまして。"
+                    ForeignLanguage.KOREAN -> "안녕하세요! 만나서 반갑습니다."
+                    ForeignLanguage.FRENCH -> "Bonjour ! Enchanté de vous rencontrer."
+                    ForeignLanguage.GERMAN -> "Hallo! Schön, Sie kennenzulernen."
+                    ForeignLanguage.SPANISH -> "¡Hola! Mucho gusto."
+                }
             }
             if (text.contains("谢谢")) {
-                return "Thank you very much!"
+                return when (foreignLang) {
+                    ForeignLanguage.ENGLISH -> "Thank you very much!"
+                    ForeignLanguage.JAPANESE -> "どうもありがとうございます！"
+                    ForeignLanguage.KOREAN -> "정말 감사합니다!"
+                    ForeignLanguage.FRENCH -> "Merci beaucoup !"
+                    ForeignLanguage.GERMAN -> "Vielen Dank!"
+                    ForeignLanguage.SPANISH -> "¡Muchas gracias!"
+                }
             }
             if (text.contains("请问") && text.contains("怎么走")) {
-                return "Excuse me, could you tell me how to get there?"
+                return when (foreignLang) {
+                    ForeignLanguage.ENGLISH -> "Excuse me, could you tell me how to get there?"
+                    ForeignLanguage.JAPANESE -> "すみません、そこへの行き方を教えていただけますか？"
+                    ForeignLanguage.KOREAN -> "실례합니다, 거기 가는 길을 알려주시겠어요?"
+                    ForeignLanguage.FRENCH -> "Excusez-moi, pourriez-vous m'indiquer le chemin ?"
+                    ForeignLanguage.GERMAN -> "Entschuldigung, könnten Sie mir den Weg dorthin sagen?"
+                    ForeignLanguage.SPANISH -> "Disculpe, ¿podría decirme cómo llegar allí?"
+                }
             }
         }
         return null
     }
 
-    private fun heuristicEnToZh(text: String): String {
+    private fun heuristicForeignToZh(text: String, foreignLang: ForeignLanguage): String {
+        if (foreignLang != ForeignLanguage.ENGLISH) {
+            return "【请切豆包/DeepSeek或下载端侧大模型译${foreignLang.zhName}】$text"
+        }
         val glossary = listOf(
             "good morning" to "早上好",
             "good afternoon" to "下午好",
@@ -313,7 +410,10 @@ object TranslationRouter {
         return if (hits > 0) "【端侧译】$result" else "【端侧离线识别】$text"
     }
 
-    private fun heuristicZhToEn(text: String): String {
+    private fun heuristicZhToForeign(text: String, foreignLang: ForeignLanguage): String {
+        if (foreignLang != ForeignLanguage.ENGLISH) {
+            return "【请配置云端Key或下载端侧大模型译为${foreignLang.zhName}】$text"
+        }
         val glossary = listOf(
             "开放时间" to "Opening hours",
             "早上" to "morning",

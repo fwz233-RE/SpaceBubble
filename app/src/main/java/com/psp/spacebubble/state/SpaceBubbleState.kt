@@ -27,6 +27,140 @@ enum class DeepSeekAsrSource(val label: String, val shortLabel: String) {
     LOCAL_ZIPFORMER("本地流式 Zipformer", "本地流式"),
 }
 
+/**
+ * Target foreign languages paired with Simplified Chinese.
+ */
+enum class ForeignLanguage(
+    val code: String,
+    val zhName: String,
+    val shortZh: String,
+    val badgeCode: String,
+    val englishName: String,
+    val nativeName: String,
+) {
+    ENGLISH("en", "英语", "英", "EN", "English", "English"),
+    JAPANESE("ja", "日语", "日", "JA", "Japanese", "日本語"),
+    KOREAN("ko", "韩语", "韩", "KO", "Korean", "한국어"),
+    FRENCH("fr", "法语", "法", "FR", "French", "Français"),
+    GERMAN("de", "德语", "德", "DE", "German", "Deutsch"),
+    SPANISH("es", "西班牙语", "西", "ES", "Spanish", "Español");
+
+    val dockLabel: String
+        get() = "$zhName $badgeCode"
+
+    fun next(): ForeignLanguage {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+
+    companion object {
+        fun fromCode(code: String?): ForeignLanguage =
+            entries.firstOrNull { it.code.equals(code?.trim(), ignoreCase = true) } ?: ENGLISH
+    }
+}
+
+/**
+ * Automatic bidirectional vs explicit forward (Foreign -> Chinese) / reverse (Chinese -> Foreign) lock.
+ */
+enum class TranslationDirection(
+    val storageKey: String,
+    val titleZh: String,
+) {
+    AUTO("auto", "自动双向"),
+    FOREIGN_TO_ZH("foreign_to_zh", "外语 → 中文"),
+    ZH_TO_FOREIGN("zh_to_foreign", "中文 → 外语");
+
+    fun dockLabel(lang: ForeignLanguage): String = when (this) {
+        AUTO -> "自动 中↔${lang.shortZh}"
+        FOREIGN_TO_ZH -> "仅 ${lang.shortZh}→中"
+        ZH_TO_FOREIGN -> "仅 中→${lang.shortZh}"
+    }
+
+    fun chipLabel(lang: ForeignLanguage): String = when (this) {
+        AUTO -> "自动 (中↔${lang.shortZh})"
+        FOREIGN_TO_ZH -> "${lang.shortZh} → 中文"
+        ZH_TO_FOREIGN -> "中文 → ${lang.shortZh}"
+    }
+
+    fun next(): TranslationDirection {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+
+    companion object {
+        fun fromKey(key: String?): TranslationDirection =
+            entries.firstOrNull { it.storageKey.equals(key?.trim(), ignoreCase = true) } ?: AUTO
+    }
+}
+
+data class ResolvedTurnDirection(
+    val translateToZh: Boolean,
+    val speaker: SpeakerId,
+    val roleLabel: String,
+    val directionLabel: String,
+)
+
+fun resolveTurnDirection(
+    detectedLangCode: String,
+    foreignLang: ForeignLanguage,
+    direction: TranslationDirection,
+): ResolvedTurnDirection {
+    val toZh = when (direction) {
+        TranslationDirection.FOREIGN_TO_ZH -> true
+        TranslationDirection.ZH_TO_FOREIGN -> false
+        TranslationDirection.AUTO -> !detectedLangCode.equals("zh", ignoreCase = true)
+    }
+    return if (toZh) {
+        ResolvedTurnDirection(
+            translateToZh = true,
+            speaker = SpeakerId.ALEX_EN,
+            roleLabel = "${foreignLang.zhName}发言",
+            directionLabel = "${foreignLang.badgeCode} → 中文",
+        )
+    } else {
+        ResolvedTurnDirection(
+            translateToZh = false,
+            speaker = SpeakerId.LIN_ZH,
+            roleLabel = "中文发言",
+            directionLabel = "中文 → ${foreignLang.badgeCode}",
+        )
+    }
+}
+
+/**
+ * Multi-script utterance language detector distinguishing Japanese Kana, Korean Hangul,
+ * Simplified/Traditional Chinese Hanzi, and Latin/European scripts.
+ */
+fun detectUtteranceLangCode(
+    text: String,
+    fallbackLangCode: String = "en",
+): String {
+    var kana = 0
+    var hangul = 0
+    var hanzi = 0
+    var latin = 0
+    for (ch in text) {
+        val code = ch.code
+        when {
+            code in 0x3040..0x30FF || code in 0x31F0..0x31FF -> kana++
+            code in 0xAC00..0xD7AF || code in 0x1100..0x11FF || code in 0x3130..0x318F -> hangul++
+            code in 0x4E00..0x9FFF -> hanzi++
+            ch in 'a'..'z' || ch in 'A'..'Z' || code in 0x00C0..0x024F -> latin++
+        }
+    }
+    return when {
+        kana >= 1 -> "ja"
+        hangul >= 1 -> "ko"
+        hanzi >= 1 && latin == 0 -> "zh"
+        hanzi >= 2 && hanzi >= latin / 2 -> "zh"
+        latin >= 2 && hanzi == 0 -> {
+            val fb = fallbackLangCode.lowercase(Locale.US)
+            if (fb in setOf("en", "fr", "de", "es")) fb else "en"
+        }
+        else -> fallbackLangCode.lowercase(Locale.US).ifBlank { "en" }
+    }
+}
+
 enum class OfflineNmtTier(
     val shortLabel: String,
     val titleLabel: String,
@@ -65,8 +199,8 @@ enum class SpeakerId(
     val targetLang: String,
     val directionTag: String,
 ) {
-    ALEX_EN("Alex", "EN", "ZH", "EN → 中文"),
-    LIN_ZH("林悦", "ZH", "EN", "中文 → EN"),
+    ALEX_EN("外语发言", "EN", "ZH", "EN → 中文"),
+    LIN_ZH("中文发言", "ZH", "EN", "中文 → EN"),
 }
 
 data class BubbleMessage(
@@ -78,6 +212,8 @@ data class BubbleMessage(
     val latencyMs: Long,
     val timestamp: String,
     val isStreaming: Boolean = false,
+    val roleLabel: String = speaker.displayName,
+    val directionLabel: String = speaker.directionTag,
 )
 
 data class SpeakerSpatialPose(
@@ -107,6 +243,8 @@ data class ApiSettings(
     val doubaoBaseUrl: String = "wss://openspeech.bytedance.com/api/v3/realtime",
     val doubaoModel: String = "1.3.0.0",
     val offlineNmtTier: OfflineNmtTier = OfflineNmtTier.FAST_0_5B,
+    val foreignLanguage: ForeignLanguage = ForeignLanguage.ENGLISH,
+    val translationDirection: TranslationDirection = TranslationDirection.AUTO,
 )
 
 data class SpaceBubbleUiState(
@@ -132,53 +270,26 @@ data class SpaceBubbleUiState(
     val smoothingEnabled: Boolean = true,
     val isListeningMic: Boolean = false,
     val consoleWindowOpen: Boolean = false,
+    val isBubbleDismissed: Boolean = false,
     val pose: SpeakerSpatialPose = SpeakerSpatialPose(),
-    val activeBubble: BubbleMessage = BubbleMessage(
-        id = 1L,
-        speaker = SpeakerId.ALEX_EN,
-        originalText = "Welcome to PICO Space Program! The floating bubble locks onto my 3D head position.",
-        translatedText = "欢迎来到 PICO 空间应用大赛！悬浮双语气泡已锁定我的 3D 空间人头位置。",
-        engineLabel = "离线端侧 · Zipformer流式",
-        latencyMs = 138L,
-        timestamp = currentClock(),
-    ),
-    val history: List<BubbleMessage> = listOf(
-        BubbleMessage(
-            id = 1L,
-            speaker = SpeakerId.ALEX_EN,
-            originalText = "Welcome to PICO Space Program! The floating bubble locks onto my 3D head position.",
-            translatedText = "欢迎来到 PICO 空间应用大赛！悬浮双语气泡已锁定我的 3D 空间人头位置。",
-            engineLabel = "离线端侧 · Zipformer流式",
-            latencyMs = 138L,
-            timestamp = currentClock(),
-        ),
-    ),
+    val activeBubble: BubbleMessage? = null,
+    val history: List<BubbleMessage> = emptyList(),
     val apiSettings: ApiSettings = ApiSettings(),
-    val statusBanner: String = "3D 空间人头锚点已锁定 · 气泡实时跟随中",
-)
+    val statusBanner: String = "点击底部「实时同传」开始收音 · 支持多语种与正反向切换",
+) {
+    /**
+     * Never display a permanent uncloseable Welcome bubble on launch.
+     * Show the floating 3D bubble only while listening or when a live utterance exists and hasn't been closed.
+     */
+    val shouldShowFloatingBubble: Boolean
+        get() = !isBubbleDismissed && (isListeningMic || activeBubble != null)
+}
 
 object SpaceBubbleStore {
     private val _state = MutableStateFlow(SpaceBubbleUiState())
     val state: StateFlow<SpaceBubbleUiState> = _state.asStateFlow()
 
-    private var nextMsgId = 2L
-
-    private val enSamples = listOf(
-        "Excuse me, where is the main spatial computing showcase hall?" to "请问空间计算主展厅往哪边走？",
-        "Even when I walk around, the translation bubble stays right beside me." to "即使我在房间里走动，翻译气泡也会稳稳跟在我头侧。",
-        "Can this glasses app translate Chinese and English without internet?" to "这款眼镜软件在没有网络的时候也能中英互译吗？",
-        "Let's test the latency difference between local edge AI and DeepSeek." to "我们来测试一下端侧离线模型和 DeepSeek 云端的延迟对比。",
-    )
-
-    private val zhSamples = listOf(
-        "你好，欢迎体验基于 PICO Spatial SDK 的空间气泡实时同传。" to "Hello, welcome to SpaceBubble real-time spatial translation built on PICO Spatial SDK.",
-        "断网时会由本地 Zipformer 流式模型边说边出字幕并完成中英互译。" to "When offline, the on-device streaming Zipformer model transcribes live and translates locally.",
-        "有网时一键切换 DeepSeek 或豆包云端接口，首字延迟控制在三百毫秒内。" to "When online, switch to DeepSeek or Doubao cloud API with under 300ms first-token latency.",
-        "现在你可以试试拉近或拉远距离，看气泡在 Z 轴深度上的平滑防抖效果。" to "Try changing the Z-depth distance now to see the anti-jitter bubble tracking.",
-    )
-
-    private var enCursor = 0
-    private var zhCursor = 0
+    private var nextMsgId = 1L
 
     fun setSpatialMlStatus(ready: Boolean, note: String) {
         _state.update { it.copy(spatialMlPipelineReady = ready, spatialMlStatusNote = note) }
@@ -213,10 +324,77 @@ object SpaceBubbleStore {
     }
 
     fun selectEngine(engine: TranslationEngine) {
+        _state.update { current ->
+            val lang = current.apiSettings.foreignLanguage
+            val dir = current.apiSettings.translationDirection
+            val note = if (
+                engine == TranslationEngine.OFFLINE_EDGE &&
+                lang != ForeignLanguage.ENGLISH &&
+                dir != TranslationDirection.ZH_TO_FOREIGN
+            ) {
+                "已切至离线端侧（内置语音库仅识中/英；识别${lang.zhName}语音建议用豆包或云端ASR）"
+            } else {
+                "已切换翻译引擎：${engine.label}"
+            }
+            current.copy(
+                engine = engine,
+                statusBanner = note,
+            )
+        }
+    }
+
+    fun selectForeignLanguage(language: ForeignLanguage) {
+        _state.update { current ->
+            val dir = current.apiSettings.translationDirection
+            val updatedSettings = current.apiSettings.copy(foreignLanguage = language)
+            val needsCloudAsrHint = language != ForeignLanguage.ENGLISH &&
+                dir != TranslationDirection.ZH_TO_FOREIGN &&
+                (current.engine == TranslationEngine.OFFLINE_EDGE ||
+                    (current.engine == TranslationEngine.DEEPSEEK_CLOUD &&
+                        current.apiSettings.deepSeekAsrSource == DeepSeekAsrSource.LOCAL_ZIPFORMER))
+            val banner = if (needsCloudAsrHint) {
+                "已选「${language.zhName}」· 识别${language.zhName}语音请切换豆包或开启云端流式 ASR"
+            } else {
+                "已切换语种：中 ↔ ${language.zhName}（${dir.chipLabel(language)}）"
+            }
+            current.copy(
+                apiSettings = updatedSettings,
+                statusBanner = banner,
+            )
+        }
+    }
+
+    fun selectTranslationDirection(direction: TranslationDirection) {
+        _state.update { current ->
+            val lang = current.apiSettings.foreignLanguage
+            val updatedSettings = current.apiSettings.copy(translationDirection = direction)
+            val previewSpeaker = when (direction) {
+                TranslationDirection.ZH_TO_FOREIGN -> SpeakerId.LIN_ZH
+                TranslationDirection.FOREIGN_TO_ZH -> SpeakerId.ALEX_EN
+                TranslationDirection.AUTO -> current.activeSpeaker
+            }
+            current.copy(
+                activeSpeaker = previewSpeaker,
+                apiSettings = updatedSettings,
+                statusBanner = "翻译方向已设为：${direction.chipLabel(lang)}",
+            )
+        }
+    }
+
+    fun dismissBubble() {
         _state.update {
             it.copy(
-                engine = engine,
-                statusBanner = "已切换翻译引擎：${engine.label}",
+                isBubbleDismissed = true,
+                statusBanner = "已关闭空间悬浮字幕气泡（新语音到来或重新开启同传时自动显示）",
+            )
+        }
+    }
+
+    fun restoreBubble() {
+        _state.update {
+            it.copy(
+                isBubbleDismissed = false,
+                statusBanner = "已恢复显示空间悬浮字幕气泡",
             )
         }
     }
@@ -287,9 +465,14 @@ object SpaceBubbleStore {
     fun switchSpeaker() {
         _state.update {
             val next = if (it.activeSpeaker == SpeakerId.ALEX_EN) SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
+            val nextDir = if (next == SpeakerId.ALEX_EN) {
+                TranslationDirection.FOREIGN_TO_ZH
+            } else {
+                TranslationDirection.ZH_TO_FOREIGN
+            }
             it.copy(
                 activeSpeaker = next,
-                statusBanner = "当前锁定说话人：${next.displayName} (${next.directionTag})",
+                statusBanner = "当前方向：${nextDir.chipLabel(it.apiSettings.foreignLanguage)}",
             )
         }
     }
@@ -302,6 +485,7 @@ object SpaceBubbleStore {
         _state.update {
             it.copy(
                 isListeningMic = listening,
+                isBubbleDismissed = if (listening) false else it.isBubbleDismissed,
                 statusBanner = banner ?: it.statusBanner,
             )
         }
@@ -322,8 +506,15 @@ object SpaceBubbleStore {
         engineLabel: String,
         latencyMs: Long,
         isStreaming: Boolean = false,
+        roleLabel: String? = null,
+        directionLabel: String? = null,
+        unhideIfDismissed: Boolean = true,
     ): Long {
         val id = nextMsgId++
+        val snap = _state.value
+        val lang = snap.apiSettings.foreignLanguage
+        val defaultRole = if (speaker == SpeakerId.ALEX_EN) "${lang.zhName}发言" else "中文发言"
+        val defaultDir = if (speaker == SpeakerId.ALEX_EN) "${lang.badgeCode} → 中文" else "中文 → ${lang.badgeCode}"
         val msg = BubbleMessage(
             id = id,
             speaker = speaker,
@@ -333,13 +524,16 @@ object SpaceBubbleStore {
             latencyMs = latencyMs,
             timestamp = currentClock(),
             isStreaming = isStreaming,
+            roleLabel = roleLabel ?: defaultRole,
+            directionLabel = directionLabel ?: defaultDir,
         )
         _state.update { current ->
             current.copy(
                 activeSpeaker = speaker,
                 activeBubble = msg,
+                isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
                 history = (listOf(msg) + current.history).take(30),
-                statusBanner = "${speaker.displayName} 发言已翻译 · ${latencyMs}ms ($engineLabel)",
+                statusBanner = "${msg.roleLabel}已翻译 · ${latencyMs}ms ($engineLabel)",
             )
         }
         return id
@@ -353,19 +547,25 @@ object SpaceBubbleStore {
         isStreaming: Boolean,
         originalText: String? = null,
         speaker: SpeakerId? = null,
+        roleLabel: String? = null,
+        directionLabel: String? = null,
+        unhideIfDismissed: Boolean = false,
     ) {
         _state.update { current ->
-            val updatedActive = if (current.activeBubble.id == id) {
-                current.activeBubble.copy(
-                    speaker = speaker ?: current.activeBubble.speaker,
-                    originalText = originalText ?: current.activeBubble.originalText,
+            val curActive = current.activeBubble
+            val updatedActive = if (curActive != null && curActive.id == id) {
+                curActive.copy(
+                    speaker = speaker ?: curActive.speaker,
+                    originalText = originalText ?: curActive.originalText,
                     translatedText = translatedText,
                     latencyMs = latencyMs,
                     engineLabel = engineLabel,
                     isStreaming = isStreaming,
+                    roleLabel = roleLabel ?: curActive.roleLabel,
+                    directionLabel = directionLabel ?: curActive.directionLabel,
                 )
             } else {
-                current.activeBubble
+                curActive
             }
             val updatedHistory = current.history.map { msg ->
                 if (msg.id == id) {
@@ -376,6 +576,8 @@ object SpaceBubbleStore {
                         latencyMs = latencyMs,
                         engineLabel = engineLabel,
                         isStreaming = isStreaming,
+                        roleLabel = roleLabel ?: msg.roleLabel,
+                        directionLabel = directionLabel ?: msg.directionLabel,
                     )
                 } else {
                     msg
@@ -384,32 +586,11 @@ object SpaceBubbleStore {
             current.copy(
                 activeSpeaker = speaker ?: current.activeSpeaker,
                 activeBubble = updatedActive,
+                isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
                 history = updatedHistory,
                 statusBanner = if (isStreaming) "流式翻译中… (${latencyMs}ms)" else "翻译完成 · ${latencyMs}ms ($engineLabel)",
             )
         }
-    }
-
-    fun triggerSimulatedUtterance(speaker: SpeakerId) {
-        val currentEngine = _state.value.engine
-        val (orig, trans) = if (speaker == SpeakerId.ALEX_EN) {
-            enSamples[enCursor++ % enSamples.size]
-        } else {
-            zhSamples[zhCursor++ % zhSamples.size]
-        }
-        val simulatedLatency = when (currentEngine) {
-            TranslationEngine.OFFLINE_EDGE -> 115L + (enCursor + zhCursor) % 45
-            TranslationEngine.DEEPSEEK_CLOUD -> 240L + (enCursor + zhCursor) % 60
-            TranslationEngine.DOUBAO_CLOUD -> 210L + (enCursor + zhCursor) % 50
-        }
-        pushBubble(
-            speaker = speaker,
-            originalText = orig,
-            translatedText = trans,
-            engineLabel = "${currentEngine.shortLabel} · 演示",
-            latencyMs = simulatedLatency,
-            isStreaming = false,
-        )
     }
 
     fun updateStatusBanner(text: String) {

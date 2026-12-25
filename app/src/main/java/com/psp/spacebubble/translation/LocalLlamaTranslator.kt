@@ -3,6 +3,7 @@ package com.psp.spacebubble.translation
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.psp.spacebubble.state.ForeignLanguage
 import com.psp.spacebubble.state.OfflineNmtTier
 import com.psp.spacebubble.state.SpaceBubbleStore
 import kotlinx.coroutines.CancellationException
@@ -324,7 +325,8 @@ object LocalLlamaTranslator {
      */
     suspend fun translateStreaming(
         text: String,
-        sourceLang: String,
+        translateToZh: Boolean,
+        foreignLang: ForeignLanguage,
         preferredTier: OfflineNmtTier,
         onStreamDelta: (partialText: String, elapsedMs: Long) -> Unit,
     ): TranslationOutcome? = withContext(Dispatchers.IO) {
@@ -340,7 +342,8 @@ object LocalLlamaTranslator {
             try {
                 val prompt = buildTranslationPrompt(
                     cleanText = text.trim(),
-                    sourceLang = sourceLang,
+                    translateToZh = translateToZh,
+                    foreignLang = foreignLang,
                     isIndexTranslate2B = (activeTier == OfflineNmtTier.BILIBILI_INDEX_2B ||
                         ggufFile.name.contains("Index-Translate", ignoreCase = true)),
                 )
@@ -372,7 +375,7 @@ object LocalLlamaTranslator {
                 val effectiveTtft = if (ttft > 0L) ttft else total
                 Log.i(
                     TAG,
-                    "LocalLlama (${activeTier.shortLabel}) $sourceLang translated in ttft=${effectiveTtft}ms " +
+                    "LocalLlama (${activeTier.shortLabel}) toZh=$translateToZh lang=${foreignLang.code} translated in ttft=${effectiveTtft}ms " +
                         "total=${total}ms: \"$text\" -> \"$finalOut\""
                 )
                 TranslationOutcome(
@@ -454,18 +457,19 @@ object LocalLlamaTranslator {
      */
     private fun buildTranslationPrompt(
         cleanText: String,
-        sourceLang: String,
+        translateToZh: Boolean,
+        foreignLang: ForeignLanguage,
         isIndexTranslate2B: Boolean,
     ): String {
         return if (isIndexTranslate2B) {
-            val targetLangName = if (sourceLang == "en") "简体中文" else "英文"
+            val targetLangName = if (translateToZh) "简体中文" else foreignLang.zhName
             val userInstruction = "请将以下文本翻译为${targetLangName}，直接输出翻译结果，不要进行任何解释。\n\n$cleanText"
             "<|im_start|>user\n$userInstruction<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         } else {
-            val sysMsg = if (sourceLang == "en") {
-                "Translate English to concise Simplified Chinese. Output translation only."
+            val sysMsg = if (translateToZh) {
+                "Translate ${foreignLang.englishName} to concise Simplified Chinese. Output translation only."
             } else {
-                "Translate Chinese to natural concise English. Output translation only."
+                "Translate Simplified Chinese to natural concise ${foreignLang.englishName} (${foreignLang.nativeName}). Output translation only."
             }
             "<|im_start|>system\n$sysMsg<|im_end|>\n<|im_start|>user\n$cleanText<|im_end|>\n<|im_start|>assistant\n"
         }
@@ -488,6 +492,11 @@ object LocalLlamaTranslator {
             "Translated text:",
             "Simplified Chinese:",
             "English:",
+            "Japanese:",
+            "Korean:",
+            "French:",
+            "German:",
+            "Spanish:",
             "译文：",
             "翻译结果：",
             "翻译：",

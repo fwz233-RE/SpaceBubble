@@ -4,6 +4,9 @@ import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import com.psp.spacebubble.state.ApiSettings
+import com.psp.spacebubble.state.ForeignLanguage
+import com.psp.spacebubble.state.TranslationDirection
+import com.psp.spacebubble.state.detectUtteranceLangCode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -107,6 +110,12 @@ object DoubaoSeedRealtimeClient {
     @Volatile
     private var activeEndpoint: String = ""
     @Volatile
+    private var activeSessionSignature: String = ""
+    @Volatile
+    private var activeForeignLang: ForeignLanguage = ForeignLanguage.ENGLISH
+    @Volatile
+    private var activeDirection: TranslationDirection = TranslationDirection.AUTO
+    @Volatile
     private var sessionReady: Boolean = false
     @Volatile
     private var lastActivityMs: Long = 0L
@@ -155,10 +164,20 @@ object DoubaoSeedRealtimeClient {
         if (apiKey.isEmpty()) return@withContext (false to false)
         val endpoint = settings.doubaoBaseUrl.trim().takeIf { it.startsWith("ws") } ?: DEFAULT_ENDPOINT
         val wireModel = resolveWireModel(settings.doubaoModel)
+        val foreignLang = settings.foreignLanguage
+        val direction = settings.translationDirection
+        val targetSignature = "$wireModel|${foreignLang.code}|${direction.storageKey}"
 
         connectMutex.withLock {
             val idleTooLong = lastActivityMs > 0L && (SystemClock.elapsedRealtime() - lastActivityMs) > 8_500L
-            if (webSocket != null && sessionReady && !idleTooLong && activeApiKey == apiKey && activeEndpoint == endpoint) {
+            if (
+                webSocket != null &&
+                sessionReady &&
+                !idleTooLong &&
+                activeApiKey == apiKey &&
+                activeEndpoint == endpoint &&
+                activeSessionSignature == targetSignature
+            ) {
                 return@withContext (true to true)
             }
             closeInternal(if (idleTooLong) "idle_refresh" else "reconnecting")
@@ -168,6 +187,10 @@ object DoubaoSeedRealtimeClient {
             sessionReadyDeferred = readyDef
             activeApiKey = apiKey
             activeEndpoint = endpoint
+            activeSessionSignature = targetSignature
+            activeForeignLang = foreignLang
+            activeDirection = direction
+            activeFallbackLang = foreignLang.code
             sessionReady = false
 
             val req = Request.Builder()
@@ -175,21 +198,17 @@ object DoubaoSeedRealtimeClient {
                 .addHeader("X-Api-Key", apiKey)
                 .build()
 
+            val sessionInstructions = buildSessionInstructions(foreignLang, direction)
+
             val ws = client.newWebSocket(req, object : WebSocketListener() {
                 override fun onOpen(ws: WebSocket, response: Response) {
                     val elapsed = SystemClock.elapsedRealtime() - t0
-                    Log.i(TAG, "Persistent Seed-Realtime WS opened in ${elapsed}ms (HTTP ${response.code})")
+                    Log.i(TAG, "Persistent Seed-Realtime WS opened in ${elapsed}ms (HTTP ${response.code}, sig=$targetSignature)")
                     val sessionCreate = JSONObject().apply {
                         put("type", "session.create")
                         put("session", JSONObject().apply {
                             put("model", wireModel)
-                            put(
-                                "instructions",
-                                "You are a simultaneous bilingual translator (English <-> Simplified Chinese). " +
-                                    "When the speaker talks in English, output ONLY the natural, concise Simplified Chinese translation. " +
-                                    "When the speaker talks in Chinese, output ONLY the natural, concise English translation. " +
-                                    "Never reply conversationally, never ask follow-up questions, never explain; output ONLY the translation."
-                            )
+                            put("instructions", sessionInstructions)
                             put("audio", JSONObject().apply {
                                 put("input", JSONObject().apply {
                                     put("format", JSONObject().apply {
@@ -944,16 +963,39 @@ object DoubaoSeedRealtimeClient {
         return clean
     }
 
-    private fun detectLang(text: String, fallback: String, invertedIfNoTranscript: Boolean = false): String {
-        val cjk = text.count { it.code in 0x4E00..0x9FFF }
-        val latin = text.count { it in 'a'..'z' || it in 'A'..'Z' }
-        val textLang = when {
-            cjk >= 2 && cjk >= latin / 2 -> "zh"
-            latin >= 4 && cjk == 0 -> "en"
-            else -> fallback
+    private fun buildSessionInstructions(
+        foreignLang: ForeignLanguage,
+        direction: TranslationDirection,
+    ): String {
+        return when (direction) {
+            TranslationDirection.AUTO ->
+                "You are a simultaneous bilingual interpreter between Simplified Chinese and ${foreignLang.englishName} (${foreignLang.nativeName}). " +
+                    "When the speaker talks in Simplified Chinese, output ONLY the natural, concise ${foreignLang.englishName} (${foreignLang.nativeName}) translation. " +
+                    "When the speaker talks in ${foreignLang.englishName} (or any non-Chinese language), output ONLY the natural, concise Simplified Chinese translation. " +
+                    "Never reply conversationally, never ask follow-up questions, never explain; output ONLY the translation."
+
+            TranslationDirection.FOREIGN_TO_ZH ->
+                "You are a simultaneous interpreter translating ${foreignLang.englishName} (${foreignLang.nativeName}) into Simplified Chinese. " +
+                    "Translate everything the speaker says into natural, concise Simplified Chinese. " +
+                    "Never reply conversationally, never ask follow-up questions, never explain; output ONLY the Simplified Chinese translation."
+
+            TranslationDirection.ZH_TO_FOREIGN ->
+                "You are a simultaneous interpreter translating Simplified Chinese into ${foreignLang.englishName} (${foreignLang.nativeName}). " +
+                    "Translate everything the speaker says into natural, concise ${foreignLang.englishName} (${foreignLang.nativeName}). " +
+                    "Never reply conversationally, never ask follow-up questions, never explain; output ONLY the ${foreignLang.englishName} translation."
         }
+    }
+
+    private fun detectLang(text: String, fallback: String, invertedIfNoTranscript: Boolean = false): String {
+        when (activeDirection) {
+            TranslationDirection.FOREIGN_TO_ZH -> return activeForeignLang.code
+            TranslationDirection.ZH_TO_FOREIGN -> return "zh"
+            TranslationDirection.AUTO -> Unit
+        }
+        val effectiveFallback = fallback.ifBlank { activeForeignLang.code }
+        val textLang = detectUtteranceLangCode(text, effectiveFallback)
         return if (invertedIfNoTranscript) {
-            if (textLang == "zh") "en" else "zh"
+            if (textLang == "zh") activeForeignLang.code else "zh"
         } else {
             textLang
         }

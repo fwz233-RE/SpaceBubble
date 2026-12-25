@@ -35,6 +35,8 @@ object ApiConfigStore {
     private const val KEY_DB_KEY = "doubao_api_key"
     private const val KEY_DB_MODEL = "doubao_model"
     private const val KEY_OFFLINE_NMT_TIER = "offline_nmt_tier"
+    private const val KEY_FOREIGN_LANG = "foreign_language"
+    private const val KEY_TRANSLATION_DIR = "translation_direction"
     private const val TRIAL_ENDPOINT_URL = "https://www.fwz233.com/spacebubble/v1/trial-keys"
     private val PICO_HW_MARKERS = listOf("pico", "picovr", "swan", "sparrow", "phoenix")
     private val ATTEST_SEED = byteArrayOf(
@@ -54,6 +56,8 @@ object ApiConfigStore {
             "index_2b" -> OfflineNmtTier.BILIBILI_INDEX_2B
             else -> OfflineNmtTier.FAST_0_5B
         }
+        val savedForeignLang = ForeignLanguage.fromCode(prefs.getString(KEY_FOREIGN_LANG, "en"))
+        val savedDirection = TranslationDirection.fromKey(prefs.getString(KEY_TRANSLATION_DIR, "auto"))
         var settings = ApiSettings(
             deepSeekApiKey = prefs.getString(KEY_DS_KEY, "").orEmpty(),
             deepSeekModel = prefs.getString(KEY_DS_MODEL, "deepseek-flash").orEmpty().ifBlank { "deepseek-flash" },
@@ -62,6 +66,8 @@ object ApiConfigStore {
             doubaoModel = prefs.getString(KEY_DB_MODEL, "doubao-seed-realtime-1.0").orEmpty()
                 .ifBlank { "doubao-seed-realtime-1.0" },
             offlineNmtTier = savedNmtTier,
+            foreignLanguage = savedForeignLang,
+            translationDirection = savedDirection,
         )
 
         // Optional local runtime override file pushed via adb (never committed to repo)
@@ -85,6 +91,10 @@ object ApiConfigStore {
                     "fast_0_5b", "0.5b", "fast" -> OfflineNmtTier.FAST_0_5B
                     else -> settings.offlineNmtTier
                 }
+                val langRaw = json.optString("foreign_language", "").trim()
+                val foreignLang = if (langRaw.isNotEmpty()) ForeignLanguage.fromCode(langRaw) else settings.foreignLanguage
+                val dirRaw = json.optString("translation_direction", "").trim()
+                val direction = if (dirRaw.isNotEmpty()) TranslationDirection.fromKey(dirRaw) else settings.translationDirection
                 settings = settings.copy(
                     deepSeekApiKey = dsKey.ifEmpty { settings.deepSeekApiKey },
                     deepSeekModel = dsModel.ifEmpty { settings.deepSeekModel },
@@ -92,6 +102,8 @@ object ApiConfigStore {
                     doubaoApiKey = dbKey.ifEmpty { settings.doubaoApiKey },
                     doubaoModel = dbModel.ifEmpty { settings.doubaoModel },
                     offlineNmtTier = nmtTier,
+                    foreignLanguage = foreignLang,
+                    translationDirection = direction,
                 )
                 save(context, settings)
                 Log.i(
@@ -118,6 +130,8 @@ object ApiConfigStore {
             .putString(KEY_DB_KEY, settings.doubaoApiKey.trim())
             .putString(KEY_DB_MODEL, settings.doubaoModel.trim().ifEmpty { "doubao-seed-realtime-1.0" })
             .putString(KEY_OFFLINE_NMT_TIER, nmtValue)
+            .putString(KEY_FOREIGN_LANG, settings.foreignLanguage.code)
+            .putString(KEY_TRANSLATION_DIR, settings.translationDirection.storageKey)
             .apply()
     }
 

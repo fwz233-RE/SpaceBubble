@@ -45,13 +45,16 @@ import com.psp.spacebubble.spatial.SpeakerMotionSimulator
 import com.psp.spacebubble.state.ApiConfigStore
 import com.psp.spacebubble.state.DeepSeekAsrSource
 import com.psp.spacebubble.state.DepthPreset
+import com.psp.spacebubble.state.ForeignLanguage
 import com.psp.spacebubble.state.OfflineNmtTier
 import com.psp.spacebubble.state.SpaceBubbleStore
 import com.psp.spacebubble.state.SpaceBubbleUiState
 import com.psp.spacebubble.state.SpeakerId
 import com.psp.spacebubble.state.SpeakerSpatialPose
 import com.psp.spacebubble.state.TrackingSource
+import com.psp.spacebubble.state.TranslationDirection
 import com.psp.spacebubble.state.TranslationEngine
+import com.psp.spacebubble.state.resolveTurnDirection
 import com.psp.spacebubble.translation.DoubaoLiveStreamListener
 import com.psp.spacebubble.translation.DoubaoSeedRealtimeClient
 import com.psp.spacebubble.translation.LocalLlamaTranslator
@@ -135,8 +138,13 @@ fun HomeStage() {
     val faceTracker = remember(context) { SpatialMlFaceTracker(context.applicationContext) }
 
     fun handleAsrAndTranslate(asr: AsrResult, existingBubbleId: Long? = null) {
-        val speaker = if (asr.detectedLang == "zh") SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
         val snap = SpaceBubbleStore.state.value
+        val plan = resolveTurnDirection(
+            detectedLangCode = asr.detectedLang,
+            foreignLang = snap.apiSettings.foreignLanguage,
+            direction = snap.apiSettings.translationDirection,
+        )
+        val speaker = plan.speaker
         val sourceTag = asr.engineShortTag
         val msgId = if (existingBubbleId != null) {
             SpaceBubbleStore.updateBubbleTranslation(
@@ -147,6 +155,9 @@ fun HomeStage() {
                 isStreaming = true,
                 originalText = asr.text,
                 speaker = speaker,
+                roleLabel = plan.roleLabel,
+                directionLabel = plan.directionLabel,
+                unhideIfDismissed = true,
             )
             existingBubbleId
         } else {
@@ -157,6 +168,9 @@ fun HomeStage() {
                 engineLabel = "${snap.engine.shortLabel} · $sourceTag",
                 latencyMs = asr.asrLatencyMs,
                 isStreaming = true,
+                roleLabel = plan.roleLabel,
+                directionLabel = plan.directionLabel,
+                unhideIfDismissed = true,
             )
         }
         scope.launch {
@@ -208,14 +222,20 @@ fun HomeStage() {
         if (snap.engine != TranslationEngine.DOUBAO_CLOUD || snap.apiSettings.doubaoApiKey.isBlank()) {
             return false
         }
-        val initialSpeaker = if (fallbackLangHint == "zh") SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
+        val initPlan = resolveTurnDirection(
+            detectedLangCode = fallbackLangHint,
+            foreignLang = snap.apiSettings.foreignLanguage,
+            direction = snap.apiSettings.translationDirection,
+        )
         val msgId = SpaceBubbleStore.pushBubble(
-            speaker = initialSpeaker,
+            speaker = initPlan.speaker,
             originalText = if (DoubaoSeedRealtimeClient.isConnected()) "豆包长连接实时听译中…" else "正在建立豆包长连接…",
             translatedText = "同声传译中…",
             engineLabel = "豆包 Realtime",
             latencyMs = 0L,
             isStreaming = true,
+            roleLabel = initPlan.roleLabel,
+            directionLabel = initPlan.directionLabel,
         )
         val outcome = DoubaoSeedRealtimeClient.streamAudioTranslate(
             pcm16kMonoBytes = pcmBytes,
@@ -223,15 +243,19 @@ fun HomeStage() {
             fallbackLangHint = fallbackLangHint,
             paceChunkDelayMs = paceChunkDelayMs,
             onTranscriptUpdate = { tr, lang ->
-                val spk = if (lang == "zh") SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
+                val curCfg = SpaceBubbleStore.state.value.apiSettings
+                val plan = resolveTurnDirection(lang, curCfg.foreignLanguage, curCfg.translationDirection)
                 SpaceBubbleStore.updateBubbleTranslation(
                     id = msgId,
-                    translatedText = SpaceBubbleStore.state.value.activeBubble.translatedText,
-                    latencyMs = SpaceBubbleStore.state.value.activeBubble.latencyMs,
+                    translatedText = SpaceBubbleStore.state.value.activeBubble?.translatedText ?: "同声传译中…",
+                    latencyMs = SpaceBubbleStore.state.value.activeBubble?.latencyMs ?: 0L,
                     engineLabel = "豆包 Realtime · 听译中",
                     isStreaming = true,
                     originalText = tr,
-                    speaker = spk,
+                    speaker = plan.speaker,
+                    roleLabel = plan.roleLabel,
+                    directionLabel = plan.directionLabel,
+                    unhideIfDismissed = true,
                 )
             },
             onTranslationDelta = { partial, ttftMs ->
@@ -241,14 +265,19 @@ fun HomeStage() {
                     latencyMs = ttftMs,
                     engineLabel = "豆包 Realtime · ${ttftMs}ms",
                     isStreaming = true,
+                    unhideIfDismissed = true,
                 )
             },
         )
         if (outcome.success) {
-            val finalSpeaker = if (outcome.detectedLang == "zh") SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
+            val finalPlan = resolveTurnDirection(
+                detectedLangCode = outcome.detectedLang,
+                foreignLang = snap.apiSettings.foreignLanguage,
+                direction = snap.apiSettings.translationDirection,
+            )
             Log.i(
                 TAG,
-                "E2E_DOUBAO_PERSISTENT warm=${outcome.wasWarmConnection} speaker=${finalSpeaker.displayName} " +
+                "E2E_DOUBAO_PERSISTENT warm=${outcome.wasWarmConnection} role=${finalPlan.roleLabel} " +
                     "lang=${outcome.detectedLang} ttftMs=${outcome.ttftMs} totalMs=${outcome.totalLatencyMs} " +
                     "orig=\"${outcome.transcript}\" trans=\"${outcome.translatedText}\""
             )
@@ -259,7 +288,10 @@ fun HomeStage() {
                 engineLabel = outcome.engineUsedLabel,
                 isStreaming = false,
                 originalText = outcome.transcript,
-                speaker = finalSpeaker,
+                speaker = finalPlan.speaker,
+                roleLabel = finalPlan.roleLabel,
+                directionLabel = finalPlan.directionLabel,
+                unhideIfDismissed = true,
             )
             return true
         }
@@ -302,14 +334,20 @@ fun HomeStage() {
             SpaceBubbleStore.updateStatusBanner("正在通过豆包云端流式 ASR → DeepSeek 推理 $label …")
             scope.launch {
                 val pcm = SenseVoiceAsrEngine.readAssetPcm16Bytes(context, assetPath)
-                val initSpk = if (langHint == "zh") SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
+                val initPlan = resolveTurnDirection(
+                    detectedLangCode = langHint,
+                    foreignLang = snap.apiSettings.foreignLanguage,
+                    direction = snap.apiSettings.translationDirection,
+                )
                 val msgId = SpaceBubbleStore.pushBubble(
-                    speaker = initSpk,
+                    speaker = initPlan.speaker,
                     originalText = "云端流式识别中…",
                     translatedText = "等待 DeepSeek 译文…",
                     engineLabel = "DeepSeek · 云端流式ASR",
                     latencyMs = 0L,
                     isStreaming = true,
+                    roleLabel = initPlan.roleLabel,
+                    directionLabel = initPlan.directionLabel,
                 )
                 val cloudAsr = DoubaoSeedRealtimeClient.streamCloudAsr(
                     pcm16kMonoBytes = pcm,
@@ -317,7 +355,8 @@ fun HomeStage() {
                     fallbackLangHint = langHint,
                     paceChunkDelayMs = if (paceChunkDelayMs > 0L) paceChunkDelayMs else 22L,
                     onTranscriptUpdate = { partial, detectedLang ->
-                        val spk = if (detectedLang == "zh") SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
+                        val curCfg = SpaceBubbleStore.state.value.apiSettings
+                        val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
                         SpaceBubbleStore.updateBubbleTranslation(
                             id = msgId,
                             translatedText = "边说边识中…",
@@ -325,7 +364,10 @@ fun HomeStage() {
                             engineLabel = "DeepSeek · 云端流式ASR",
                             isStreaming = true,
                             originalText = partial,
-                            speaker = spk,
+                            speaker = plan.speaker,
+                            roleLabel = plan.roleLabel,
+                            directionLabel = plan.directionLabel,
+                            unhideIfDismissed = true,
                         )
                     },
                 )
@@ -359,16 +401,19 @@ fun HomeStage() {
                 assetPath = assetPath,
                 paceRealtime = paceLocalRealtime,
                 onPartial = { partialText, detectedLang, _ ->
-                    val spk = if (detectedLang == "zh") SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
+                    val curCfg = SpaceBubbleStore.state.value.apiSettings
+                    val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
                     val existing = streamingBubbleId
                     if (existing == null) {
                         streamingBubbleId = SpaceBubbleStore.pushBubble(
-                            speaker = spk,
+                            speaker = plan.speaker,
                             originalText = partialText,
                             translatedText = "边说边识中…",
                             engineLabel = "${snap.engine.shortLabel} · Zipformer流式",
                             latencyMs = 0L,
                             isStreaming = true,
+                            roleLabel = plan.roleLabel,
+                            directionLabel = plan.directionLabel,
                         )
                     } else {
                         SpaceBubbleStore.updateBubbleTranslation(
@@ -378,7 +423,10 @@ fun HomeStage() {
                             engineLabel = "${snap.engine.shortLabel} · Zipformer流式",
                             isStreaming = true,
                             originalText = partialText,
-                            speaker = spk,
+                            speaker = plan.speaker,
+                            roleLabel = plan.roleLabel,
+                            directionLabel = plan.directionLabel,
+                            unhideIfDismissed = true,
                         )
                     }
                 },
@@ -418,16 +466,23 @@ fun HomeStage() {
             onStatus = { status -> SpaceBubbleStore.updateStatusBanner(status) },
             onPartial = { partialText, detectedLang ->
                 val curSnap = SpaceBubbleStore.state.value
-                val spk = if (detectedLang == "zh") SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
+                val plan = resolveTurnDirection(
+                    detectedLangCode = detectedLang,
+                    foreignLang = curSnap.apiSettings.foreignLanguage,
+                    direction = curSnap.apiSettings.translationDirection,
+                )
                 val bid = activeBubbleRef[0]
                 if (bid == null) {
                     activeBubbleRef[0] = SpaceBubbleStore.pushBubble(
-                        speaker = spk,
+                        speaker = plan.speaker,
                         originalText = partialText,
                         translatedText = "边说边识中…",
                         engineLabel = "${curSnap.engine.shortLabel} · Zipformer流式",
                         latencyMs = 0L,
                         isStreaming = true,
+                        roleLabel = plan.roleLabel,
+                        directionLabel = plan.directionLabel,
+                        unhideIfDismissed = true,
                     )
                 } else {
                     SpaceBubbleStore.updateBubbleTranslation(
@@ -437,7 +492,10 @@ fun HomeStage() {
                         engineLabel = "${curSnap.engine.shortLabel} · Zipformer流式",
                         isStreaming = true,
                         originalText = partialText,
-                        speaker = spk,
+                        speaker = plan.speaker,
+                        roleLabel = plan.roleLabel,
+                        directionLabel = plan.directionLabel,
+                        unhideIfDismissed = true,
                     )
                 }
             },
@@ -489,37 +547,46 @@ fun HomeStage() {
 
                     override fun onTurnStarted(turnId: Long, itemId: String) {
                         liveTurnToBubbleId.computeIfAbsent(turnId) {
+                            val curSnap = SpaceBubbleStore.state.value
                             SpaceBubbleStore.pushBubble(
-                                speaker = SpaceBubbleStore.state.value.activeSpeaker,
+                                speaker = curSnap.activeSpeaker,
                                 originalText = "正在收音识别…",
                                 translatedText = "实时同传中…",
                                 engineLabel = "豆包全双工长连接",
                                 latencyMs = 0L,
                                 isStreaming = true,
+                                unhideIfDismissed = false,
                             )
                         }
                     }
 
                     override fun onLiveTranscript(turnId: Long, itemId: String, transcript: String, detectedLang: String) {
-                        val spk = if (detectedLang == "zh") SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
+                        val curCfg = SpaceBubbleStore.state.value.apiSettings
+                        val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
                         val bid = liveTurnToBubbleId.computeIfAbsent(turnId) {
                             SpaceBubbleStore.pushBubble(
-                                speaker = spk,
+                                speaker = plan.speaker,
                                 originalText = transcript,
                                 translatedText = "实时同传中…",
                                 engineLabel = "豆包全双工长连接",
                                 latencyMs = 0L,
                                 isStreaming = true,
+                                roleLabel = plan.roleLabel,
+                                directionLabel = plan.directionLabel,
+                                unhideIfDismissed = true,
                             )
                         }
                         SpaceBubbleStore.updateBubbleTranslation(
                             id = bid,
-                            translatedText = SpaceBubbleStore.state.value.activeBubble.translatedText,
-                            latencyMs = SpaceBubbleStore.state.value.activeBubble.latencyMs,
+                            translatedText = SpaceBubbleStore.state.value.activeBubble?.translatedText ?: "实时同传中…",
+                            latencyMs = SpaceBubbleStore.state.value.activeBubble?.latencyMs ?: 0L,
                             engineLabel = "豆包全双工 · 边说边译",
                             isStreaming = true,
                             originalText = transcript,
-                            speaker = spk,
+                            speaker = plan.speaker,
+                            roleLabel = plan.roleLabel,
+                            directionLabel = plan.directionLabel,
+                            unhideIfDismissed = true,
                         )
                     }
 
@@ -531,6 +598,7 @@ fun HomeStage() {
                             latencyMs = ttftMs,
                             engineLabel = "豆包全双工 · ${ttftMs}ms",
                             isStreaming = true,
+                            unhideIfDismissed = true,
                         )
                     }
 
@@ -543,15 +611,19 @@ fun HomeStage() {
                         totalMs: Long,
                         warm: Boolean,
                     ) {
-                        val spk = if (detectedLang == "zh") SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
+                        val curCfg = SpaceBubbleStore.state.value.apiSettings
+                        val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
                         val bid = liveTurnToBubbleId.computeIfAbsent(turnId) {
                             SpaceBubbleStore.pushBubble(
-                                speaker = spk,
+                                speaker = plan.speaker,
                                 originalText = transcript,
                                 translatedText = translatedText,
                                 engineLabel = "豆包全双工 · ${ttftMs}ms",
                                 latencyMs = ttftMs,
                                 isStreaming = false,
+                                roleLabel = plan.roleLabel,
+                                directionLabel = plan.directionLabel,
+                                unhideIfDismissed = true,
                             )
                         }
                         SpaceBubbleStore.updateBubbleTranslation(
@@ -561,7 +633,10 @@ fun HomeStage() {
                             engineLabel = "豆包全双工 (${if (warm) "热连接" else "首帧"}) · ${ttftMs}ms",
                             isStreaming = false,
                             originalText = transcript.ifEmpty { null },
-                            speaker = spk,
+                            speaker = plan.speaker,
+                            roleLabel = plan.roleLabel,
+                            directionLabel = plan.directionLabel,
+                            unhideIfDismissed = true,
                         )
                     }
                 })
@@ -599,20 +674,25 @@ fun HomeStage() {
                                 engineLabel = "DeepSeek · 云端流式ASR",
                                 latencyMs = 0L,
                                 isStreaming = true,
+                                unhideIfDismissed = false,
                             )
                         }
                     }
 
                     override fun onLiveTranscript(turnId: Long, itemId: String, transcript: String, detectedLang: String) {
-                        val spk = if (detectedLang == "zh") SpeakerId.LIN_ZH else SpeakerId.ALEX_EN
+                        val curCfg = SpaceBubbleStore.state.value.apiSettings
+                        val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
                         val bid = liveTurnToBubbleId.computeIfAbsent(turnId) {
                             SpaceBubbleStore.pushBubble(
-                                speaker = spk,
+                                speaker = plan.speaker,
                                 originalText = transcript,
                                 translatedText = "边说边识中…",
                                 engineLabel = "DeepSeek · 云端流式ASR",
                                 latencyMs = 0L,
                                 isStreaming = true,
+                                roleLabel = plan.roleLabel,
+                                directionLabel = plan.directionLabel,
+                                unhideIfDismissed = true,
                             )
                         }
                         SpaceBubbleStore.updateBubbleTranslation(
@@ -622,7 +702,10 @@ fun HomeStage() {
                             engineLabel = "DeepSeek · 云端流式ASR",
                             isStreaming = true,
                             originalText = transcript,
-                            speaker = spk,
+                            speaker = plan.speaker,
+                            roleLabel = plan.roleLabel,
+                            directionLabel = plan.directionLabel,
+                            unhideIfDismissed = true,
                         )
                     }
 
@@ -694,33 +777,52 @@ fun HomeStage() {
         }
     }
 
-    // Hot-switch the active live microphone stream whenever user switches Engine or DeepSeek ASR Source mid-listening
+    // Hot-switch the active live microphone stream whenever user switches Engine, ASR Source, Language, or Direction
+    var activeMicSessionKey by remember { mutableStateOf("") }
     LaunchedEffect(
         state.isListeningMic,
         state.engine,
         state.apiSettings.deepSeekAsrSource,
         state.apiSettings.doubaoApiKey,
+        state.apiSettings.foreignLanguage,
+        state.apiSettings.translationDirection,
     ) {
-        if (!state.isListeningMic) return@LaunchedEffect
-        val desired = resolveDesiredMicRoute(SpaceBubbleStore.state.value)
-        if (activeMicRoute != ActiveMicRoute.NONE && activeMicRoute != desired) {
-            Log.i(TAG, "Hot-switching live microphone stream: $activeMicRoute -> $desired")
+        if (!state.isListeningMic) {
+            activeMicSessionKey = ""
+            return@LaunchedEffect
+        }
+        val snap = SpaceBubbleStore.state.value
+        val desired = resolveDesiredMicRoute(snap)
+        val newKey = "${desired.name}|${snap.apiSettings.foreignLanguage.code}|${snap.apiSettings.translationDirection.storageKey}"
+        if (activeMicRoute != ActiveMicRoute.NONE && (activeMicRoute != desired || (activeMicSessionKey.isNotEmpty() && activeMicSessionKey != newKey))) {
+            Log.i(TAG, "Hot-switching live microphone stream: $activeMicSessionKey -> $newKey")
+            activeMicSessionKey = newKey
             startMicSessionForCurrentConfig()
+        } else if (activeMicSessionKey.isEmpty()) {
+            activeMicSessionKey = newKey
         }
     }
 
     // Auto-prewarm persistent Doubao WebSocket for both Doubao E2E and DeepSeek Cloud Streaming ASR
-    LaunchedEffect(state.engine, state.apiSettings.doubaoApiKey, state.apiSettings.deepSeekAsrSource) {
+    LaunchedEffect(
+        state.engine,
+        state.apiSettings.doubaoApiKey,
+        state.apiSettings.deepSeekAsrSource,
+        state.apiSettings.foreignLanguage,
+        state.apiSettings.translationDirection,
+    ) {
         val needsDoubaoWs = state.engine == TranslationEngine.DOUBAO_CLOUD ||
             (state.engine == TranslationEngine.DEEPSEEK_CLOUD &&
                 state.apiSettings.deepSeekAsrSource == DeepSeekAsrSource.CLOUD_STREAMING)
-        if (needsDoubaoWs && state.apiSettings.doubaoApiKey.isNotBlank()) {
+        if (needsDoubaoWs && state.apiSettings.doubaoApiKey.isNotBlank() && !state.isListeningMic) {
             val (ok, wasWarm) = DoubaoSeedRealtimeClient.ensureConnected(state.apiSettings)
             if (ok && !wasWarm) {
+                val lang = state.apiSettings.foreignLanguage
+                val dir = state.apiSettings.translationDirection
                 val readyMsg = if (state.engine == TranslationEngine.DOUBAO_CLOUD) {
-                    "豆包全双工长连接已预热就绪（零握手延迟）"
+                    "豆包全双工长连接已就绪（${dir.chipLabel(lang)} · 零握手延迟）"
                 } else {
-                    "豆包云端流式 ASR 长连接已预热就绪（DeepSeek 零握手）"
+                    "豆包多语种云端 ASR 长连接已就绪（DeepSeek 零握手）"
                 }
                 SpaceBubbleStore.updateStatusBanner(readyMsg)
             }
@@ -874,6 +976,14 @@ fun HomeStage() {
                         }
                         "switch_speaker" -> SpaceBubbleStore.switchSpeaker()
                         "toggle_walk" -> SpaceBubbleStore.toggleWalking()
+                        "dismiss_bubble" -> SpaceBubbleStore.dismissBubble()
+                        "restore_bubble" -> SpaceBubbleStore.restoreBubble()
+                        "lang_en" -> SpaceBubbleStore.selectForeignLanguage(ForeignLanguage.ENGLISH)
+                        "lang_ja" -> SpaceBubbleStore.selectForeignLanguage(ForeignLanguage.JAPANESE)
+                        "lang_ko" -> SpaceBubbleStore.selectForeignLanguage(ForeignLanguage.KOREAN)
+                        "dir_auto" -> SpaceBubbleStore.selectTranslationDirection(TranslationDirection.AUTO)
+                        "dir_to_zh" -> SpaceBubbleStore.selectTranslationDirection(TranslationDirection.FOREIGN_TO_ZH)
+                        "dir_to_foreign" -> SpaceBubbleStore.selectTranslationDirection(TranslationDirection.ZH_TO_FOREIGN)
                         "open_console" -> navigator.openWindowContainer(CONSOLE_WINDOW_ID, CONSOLE_WINDOW_TAG)
                         "close_console" -> navigator.closeWindowContainer(CONSOLE_WINDOW_ID, CONSOLE_WINDOW_TAG)
                     }
@@ -929,6 +1039,7 @@ fun HomeStage() {
             }
 
             val snapshot = SpaceBubbleStore.state.value
+            owner.bubblePanelEntity?.enabled = snapshot.shouldShowFloatingBubble
             val liveFace = faceTracker.trackState.value
             val liveCamPos = if (liveFace.hasFaceLock) liveFace.cameraSpacePosition else null
 
@@ -1198,11 +1309,12 @@ fun HomeStage() {
                 speakerRoot.enabled = false
             }
 
-            // Attach floating speech bubble directly to Stage content beside human head
+            // Attach floating speech bubble directly to Stage content beside human head (hidden until active)
             val bubbleEntity = attachments.entity(id = BUBBLE_PANEL_ID)
             owner.bubblePanelEntity = bubbleEntity
             Log.i(TAG, "bubbleEntity resolved=${bubbleEntity != null}")
             bubbleEntity?.apply {
+                enabled = state.shouldShowFloatingBubble
                 components[TransformComponent::class.java]?.setPosition(
                     Vector3(
                         state.pose.smoothedPosition.x + state.pose.bubbleOffsetX,
@@ -1228,14 +1340,17 @@ fun HomeStage() {
             Log.i(TAG, "SpatialView initial(): scene + panels attached successfully")
         },
         update = { _, _ ->
+            owner.bubblePanelEntity?.enabled = state.shouldShowFloatingBubble
             owner.setSpeakerAccent(state.activeSpeaker == SpeakerId.ALEX_EN)
         },
         attachments = {
             AttachmentPanel(id = BUBBLE_PANEL_ID) {
                 SpeakerBubblePanel(
                     message = state.activeBubble,
-                    pose = state.pose,
-                    smoothingEnabled = state.smoothingEnabled,
+                    foreignLanguage = state.apiSettings.foreignLanguage,
+                    translationDirection = state.apiSettings.translationDirection,
+                    activeEngine = state.engine,
+                    onDismiss = { SpaceBubbleStore.dismissBubble() },
                 )
             }
 
@@ -1243,6 +1358,16 @@ fun HomeStage() {
                 ControlDockPanel(
                     state = state,
                     onSelectEngine = { SpaceBubbleStore.selectEngine(it) },
+                    onCycleLanguage = {
+                        val next = state.apiSettings.foreignLanguage.next()
+                        SpaceBubbleStore.selectForeignLanguage(next)
+                        ApiConfigStore.save(context, SpaceBubbleStore.state.value.apiSettings)
+                    },
+                    onCycleDirection = {
+                        val next = state.apiSettings.translationDirection.next()
+                        SpaceBubbleStore.selectTranslationDirection(next)
+                        ApiConfigStore.save(context, SpaceBubbleStore.state.value.apiSettings)
+                    },
                     onToggleMic = { toggleMicrophone() },
                     onToggleConsoleWindow = {
                         if (state.consoleWindowOpen) {

@@ -30,36 +30,46 @@ import com.pico.spatial.ui.design.textStyle
 import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import com.pico.spatial.ui.platform.Material
 import com.psp.spacebubble.state.SpaceBubbleUiState
+import com.psp.spacebubble.state.TranslationDirection
 import com.psp.spacebubble.state.TranslationEngine
 
 /**
  * Google Android XR "Orbiter" floating control bar.
- * Production-clean single-row translucent dark-glass capsule with ONLY the three essential
- * user actions: Live Translate Mic, Engine Switch (端侧 / DeepSeek / 豆包), and Settings & History.
+ * Single-row translucent dark-glass capsule exposing:
+ * 1. Live Translate Mic toggle
+ * 2. One-tap Target Foreign Language selector (英语 / 日语 / 韩语 / 法语 / 德语 / 西语)
+ * 3. One-tap Forward / Reverse / Auto-Bidirectional toggle (自动 中↔X / 仅 X→中 / 仅 中→X)
+ * 4. Engine Switch (端侧 / DeepSeek / 豆包)
+ * 5. Settings & Transcript Console toggle
  */
 @Composable
 fun ControlDockPanel(
     state: SpaceBubbleUiState,
     onSelectEngine: (TranslationEngine) -> Unit,
+    onCycleLanguage: () -> Unit,
+    onCycleDirection: () -> Unit,
     onToggleMic: () -> Unit,
     onToggleConsoleWindow: () -> Unit,
 ) {
     val tokens = GoogleSpatialTheme.forSpeaker(state.activeSpeaker)
     val pillShape = RoundedCornerShape(999.dp)
     val segmentSpec = SegmentControlDefaults.Small
+    val lang = state.apiSettings.foreignLanguage
+    val direction = state.apiSettings.translationDirection
+    val isDirectionLocked = direction != TranslationDirection.AUTO
 
     Row(
         modifier = Modifier
-            .size(640.dp, 88.dp)
+            .size(860.dp, 88.dp)
             .clip(pillShape)
             .backgroundMaterial(enable = true, style = Material.Regular)
             .background(tokens.glassSurface)
             .border(1.dp, tokens.glassRim, pillShape)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // 1. Primary Material 3 Expressive FAB Pill: Live Translate Mic
+        // 1. Primary Live Translate Mic Button
         Button(
             onClick = onToggleMic,
             size = ButtonDefaults.Regular,
@@ -89,7 +99,34 @@ fun ControlDockPanel(
 
         HairlineDivider(tokens)
 
-        // 2. Sleek inline Engine Segment Pill (端侧 / DeepSeek / 豆包)
+        // 2. Quick Foreign Language Selector + Auto / Forward / Reverse Direction Toggle
+        Button(
+            onClick = onCycleLanguage,
+            size = ButtonDefaults.Small,
+            shape = pillShape,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = tokens.secondaryContainer,
+                contentColor = tokens.onSecondaryContainer,
+            ),
+        ) {
+            Text(lang.dockLabel)
+        }
+
+        Button(
+            onClick = onCycleDirection,
+            size = ButtonDefaults.Small,
+            shape = pillShape,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (isDirectionLocked) tokens.primaryContainer else tokens.surfaceContainerHigh,
+                contentColor = if (isDirectionLocked) tokens.onPrimaryContainer else tokens.onSurface,
+            ),
+        ) {
+            Text(direction.dockLabel(lang))
+        }
+
+        HairlineDivider(tokens)
+
+        // 3. Inline Engine Segment Pill (端侧 / DeepSeek / 豆包)
         SegmentControl(
             modifier = Modifier
                 .weight(1f)
@@ -119,7 +156,7 @@ fun ControlDockPanel(
 
         HairlineDivider(tokens)
 
-        // 3. Secondary Window toggle pill (Settings, ASR Source, API Keys & History)
+        // 4. Secondary Window toggle pill (Settings, Full Language Grid, API Keys & History)
         Button(
             onClick = onToggleConsoleWindow,
             size = ButtonDefaults.Small,
