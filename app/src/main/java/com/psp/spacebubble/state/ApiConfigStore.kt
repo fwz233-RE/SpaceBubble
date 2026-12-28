@@ -36,7 +36,8 @@ object ApiConfigStore {
     private const val KEY_DB_MODEL = "doubao_model"
     private const val KEY_OFFLINE_NMT_TIER = "offline_nmt_tier"
     private const val KEY_FOREIGN_LANG = "foreign_language"
-    private const val KEY_TRANSLATION_DIR = "translation_direction"
+    private const val KEY_TRANSLATION_DIR = "translation_direction_v2"
+    private const val KEY_SELECTED_ENGINE = "selected_engine_v2"
     private const val TRIAL_ENDPOINT_URL = "https://www.fwz233.com/spacebubble/v1/trial-keys"
     private val PICO_HW_MARKERS = listOf("pico", "picovr", "swan", "sparrow", "phoenix")
     private val ATTEST_SEED = byteArrayOf(
@@ -57,7 +58,7 @@ object ApiConfigStore {
             else -> OfflineNmtTier.FAST_0_5B
         }
         val savedForeignLang = ForeignLanguage.fromCode(prefs.getString(KEY_FOREIGN_LANG, "en"))
-        val savedDirection = TranslationDirection.fromKey(prefs.getString(KEY_TRANSLATION_DIR, "auto"))
+        val savedDirection = TranslationDirection.fromKey(prefs.getString(KEY_TRANSLATION_DIR, "foreign_to_zh"))
         var settings = ApiSettings(
             deepSeekApiKey = prefs.getString(KEY_DS_KEY, "").orEmpty(),
             deepSeekModel = prefs.getString(KEY_DS_MODEL, "deepseek-flash").orEmpty().ifBlank { "deepseek-flash" },
@@ -133,6 +134,26 @@ object ApiConfigStore {
             .putString(KEY_FOREIGN_LANG, settings.foreignLanguage.code)
             .putString(KEY_TRANSLATION_DIR, settings.translationDirection.storageKey)
             .apply()
+    }
+
+    fun loadSavedEngine(context: Context): TranslationEngine? {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return when (prefs.getString(KEY_SELECTED_ENGINE, null)?.trim()?.lowercase(Locale.US)) {
+            "doubao" -> TranslationEngine.DOUBAO_CLOUD
+            "deepseek" -> TranslationEngine.DEEPSEEK_CLOUD
+            "offline" -> TranslationEngine.OFFLINE_EDGE
+            else -> null
+        }
+    }
+
+    fun saveSelectedEngine(context: Context, engine: TranslationEngine) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = when (engine) {
+            TranslationEngine.DOUBAO_CLOUD -> "doubao"
+            TranslationEngine.DEEPSEEK_CLOUD -> "deepseek"
+            TranslationEngine.OFFLINE_EDGE -> "offline"
+        }
+        prefs.edit().putString(KEY_SELECTED_ENGINE, raw).apply()
     }
 
     private fun hasPicoSpatialOs(context: Context): Boolean {

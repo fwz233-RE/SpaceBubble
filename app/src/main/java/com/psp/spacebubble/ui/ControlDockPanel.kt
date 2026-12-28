@@ -60,7 +60,7 @@ fun ControlDockPanel(
 
     Row(
         modifier = Modifier
-            .size(860.dp, 88.dp)
+            .size(920.dp, 88.dp)
             .clip(pillShape)
             .backgroundMaterial(enable = true, style = Material.Regular)
             .background(tokens.glassSurface)
@@ -93,6 +93,35 @@ fun ControlDockPanel(
                     text = if (state.isListeningMic) "停止同传" else "实时同传",
                     style = PicoTheme.typography.labelLarge.copy(fontSize = 15.sp),
                     fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        // Live 3D head-lock indicator dot on real headsets
+        if (!state.isEmulator) {
+            val trackLabel = when {
+                state.liveFaceLocked -> "已锁人头"
+                !state.cameraPermissionGranted -> "待授相机"
+                else -> "寻人中"
+            }
+            Row(
+                modifier = Modifier
+                    .clip(pillShape)
+                    .background(tokens.surfaceContainer)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (state.liveFaceLocked) tokens.liveGreen else tokens.onSurfaceMuted),
+                )
+                Text(
+                    text = trackLabel,
+                    style = PicoTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                    color = if (state.liveFaceLocked) tokens.liveGreen else tokens.onSurfaceVariant,
                 )
             }
         }

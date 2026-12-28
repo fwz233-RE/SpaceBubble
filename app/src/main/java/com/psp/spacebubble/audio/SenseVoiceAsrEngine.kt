@@ -128,9 +128,9 @@ object SenseVoiceAsrEngine {
                         ),
                         enableEndpoint = true,
                         endpointConfig = EndpointConfig(
-                            rule1 = EndpointRule(false, 1.4f, 0.0f),
-                            rule2 = EndpointRule(true, 0.48f, 0.0f),
-                            rule3 = EndpointRule(false, 0.0f, 10.0f),
+                            rule1 = EndpointRule(false, 1.8f, 0.0f),
+                            rule2 = EndpointRule(true, 0.78f, 0.0f),
+                            rule3 = EndpointRule(false, 0.0f, 14.0f),
                         ),
                         decodingMethod = "greedy_search",
                     )
@@ -175,9 +175,9 @@ object SenseVoiceAsrEngine {
                         ),
                         enableEndpoint = true,
                         endpointConfig = EndpointConfig(
-                            rule1 = EndpointRule(false, 1.4f, 0.0f),
-                            rule2 = EndpointRule(true, 0.48f, 0.0f),
-                            rule3 = EndpointRule(false, 0.0f, 10.0f),
+                            rule1 = EndpointRule(false, 1.8f, 0.0f),
+                            rule2 = EndpointRule(true, 0.78f, 0.0f),
+                            rule3 = EndpointRule(false, 0.0f, 14.0f),
                         ),
                         decodingMethod = "greedy_search",
                     )
@@ -608,7 +608,7 @@ object SenseVoiceAsrEngine {
                 }
 
                 val neuralEndpoint = rec.isEndpoint(stream)
-                val fastSilenceEndpoint = !neuralEndpoint && text.isNotBlank() && trailingQuietChunks >= 5
+                val fastSilenceEndpoint = !neuralEndpoint && text.isNotBlank() && trailingQuietChunks >= 8
                 if (neuralEndpoint || fastSilenceEndpoint) {
                     var flushCost = 0L
                     if (fastSilenceEndpoint) {
@@ -687,12 +687,11 @@ object SenseVoiceAsrEngine {
 
             val chunkShorts = ShortArray(1600) // 100ms @ 16kHz
             val byteBuf = ByteBuffer.allocate(chunkShorts.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-            val preRoll = ArrayDeque<ByteArray>(2) // 200ms speech-onset pre-roll so first syllable is never clipped
+            val preRoll = ArrayDeque<ByteArray>(3) // 300ms speech-onset pre-roll so soft initial consonants are never clipped
             val cleanZero100ms = ByteArray(chunkShorts.size * 2)
-            val cleanZero20ms = ByteArray(640)
+            val onsetRmsThreshold = if (isEmu) 0.0065 else 0.0048
             var inSpeechWindow = false
-            var postSpeechSilenceSent = 0
-            var idleChunksSinceKeepalive = 0
+            var quietChunksAfterSpeech = 0
 
             try {
                 recorder.startRecording()
@@ -710,35 +709,35 @@ object SenseVoiceAsrEngine {
                     }
                     val frameBytes = byteBuf.array().copyOf(read * 2)
 
-                    if (rawRms >= 0.0095) {
+                    if (rawRms >= onsetRmsThreshold) {
                         if (!inSpeechWindow) {
                             while (preRoll.isNotEmpty()) {
                                 onChunk100ms(preRoll.removeFirst())
                             }
                             inSpeechWindow = true
                         }
-                        postSpeechSilenceSent = 0
-                        idleChunksSinceKeepalive = 0
+                        quietChunksAfterSpeech = 0
                         onChunk100ms(frameBytes)
                     } else if (inSpeechWindow) {
-                        // Send 700ms of crisp digital silence so server VAD finishes the sentence cleanly
-                        // without room-noise tail triggering phantom conversational follow-up turns
-                        postSpeechSilenceSent++
-                        val zeroFrame = if (read * 2 == cleanZero100ms.size) cleanZero100ms else ByteArray(read * 2)
-                        onChunk100ms(zeroFrame)
-                        if (postSpeechSilenceSent >= 7) {
-                            inSpeechWindow = false
-                            postSpeechSilenceSent = 0
-                            preRoll.clear()
+                        quietChunksAfterSpeech++
+                        if (quietChunksAfterSpeech <= 5) {
+                            // First 500ms of quiet inside speech: keep sending REAL audio (not digital zeros!)
+                            // so soft far-field consonants and natural word pauses are never chopped mid-sentence.
+                            onChunk100ms(frameBytes)
+                        } else {
+                            // After 500ms quiet, send 400ms of crisp digital silence so server VAD finalizes the sentence;
+                            // never send fake audio keepalives during idle silence.
+                            val zeroFrame = if (read * 2 == cleanZero100ms.size) cleanZero100ms else ByteArray(read * 2)
+                            onChunk100ms(zeroFrame)
+                            if (quietChunksAfterSpeech >= 9) {
+                                inSpeechWindow = false
+                                quietChunksAfterSpeech = 0
+                                preRoll.clear()
+                            }
                         }
                     } else {
-                        if (preRoll.size >= 2) preRoll.removeFirst()
+                        if (preRoll.size >= 3) preRoll.removeFirst()
                         preRoll.addLast(frameBytes)
-                        idleChunksSinceKeepalive++
-                        if (idleChunksSinceKeepalive >= 25) {
-                            idleChunksSinceKeepalive = 0
-                            onChunk100ms(cleanZero20ms)
-                        }
                     }
                 }
             } catch (e: Exception) {
@@ -818,13 +817,13 @@ object SenseVoiceAsrEngine {
         precomputedRms: Double = computeRms(samples, count),
     ) {
         if (count <= 0) return
-        if (precomputedRms in 0.014..0.080) {
-            val gain = 1.45f
+        if (precomputedRms in 0.0045..0.080) {
+            val gain = if (precomputedRms < 0.015) 1.65f else 1.45f
             for (i in 0 until count) {
                 val boosted = (samples[i] * gain).toInt().coerceIn(-32767, 32767)
                 samples[i] = boosted.toShort()
             }
-        } else if (precomputedRms < 0.0075) {
+        } else if (precomputedRms < 0.0028) {
             for (i in 0 until count) {
                 samples[i] = (samples[i] * 0.35f).toInt().toShort()
             }

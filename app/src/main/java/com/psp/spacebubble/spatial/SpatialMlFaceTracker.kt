@@ -42,8 +42,17 @@ data class LiveFaceTrackFrame(
     val cameraSpacePosition: Vector3? = null,
     val confidence: Float = 0f,
     val sequence: Long = 0L,
+    val captureElapsedMs: Long = 0L,
     val updatedAtMs: Long = 0L,
+    val usedStereoDepth: Boolean = false,
     val statusMessage: String = "SpatialML 待启动",
+)
+
+internal data class DecodedCameraFace(
+    val position: Vector3,
+    val score: Float,
+    val usedStereoDepth: Boolean,
+    val calibratedFocalSample: Float? = null,
 )
 
 /**
@@ -55,10 +64,8 @@ data class LiveFaceTrackFrame(
  * 2. [SpatialMLSession.loadPipelinePackageFromAssets] for `SpatialML/face-mediapipe-pipeline`.
  * 3. Chained submission (`detection` -> `display`) with `waitFor` dependency handles.
  * 4. Permitted global tensor readback ([readbackContentSuspend]) of `frame_pose` (4x4 FLOAT32)
- *    and `post_det` (1x21 FLOAT32 confidence score) into camera-space 3D meters.
- *
- * On PICO Emulator or when CAMERA/SPATIAL_DATA permissions are denied, cleanly stays in
- * fallback mode without crashing or issuing forbidden retry loops.
+ *    and `post_det` (1x21 FLOAT32 bounding box + score) into camera-space 3D meters, with seamless
+ *    calibrated 2D-box pinhole recovery whenever single-pixel stereo disparity momentarily drops out.
  */
 class SpatialMlFaceTracker(
     private val appContext: Context,
@@ -66,6 +73,8 @@ class SpatialMlFaceTracker(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var workerJob: Job? = null
     private var generation: Long = 0L
+    @Volatile
+    private var startedWithSpatialDataPerm: Boolean = false
 
     private val _trackState = MutableStateFlow(LiveFaceTrackFrame())
     val trackState: StateFlow<LiveFaceTrackFrame> = _trackState.asStateFlow()
@@ -100,10 +109,12 @@ class SpatialMlFaceTracker(
             return
         }
 
-        if (!forceRestart && isActivelyRunning()) {
+        val permUpgraded = perms.spatialDataGranted && !startedWithSpatialDataPerm
+        if (!forceRestart && !permUpgraded && isActivelyRunning()) {
             return
         }
 
+        startedWithSpatialDataPerm = perms.spatialDataGranted
         val currentGen = ++generation
         val previousJob = workerJob
         workerJob = scope.launch {
@@ -132,6 +143,8 @@ class SpatialMlFaceTracker(
 
         var instance: SpatialMLInstance? = null
         var session: SpatialMLSession? = null
+        var loadedBundle: com.pico.spatial.ml.securemr.PipelinePackageBundle? = null
+        var initWaitTask: Pipeline.RunTask? = null
 
         try {
             // Bounded startup retry in case PICO SpatialML service is cold-starting right after OS permission dialog
@@ -145,29 +158,77 @@ class SpatialMlFaceTracker(
                     delay(READY_POLL_MS)
                 }
                 if (!scope.isActive || gen != generation) return
-                if (instance?.ready == true) {
-                    // Explicit zero-size disabled container per official Full Space Readback Mode spec
-                    session = instance.createSession(
+                val readyInstance = instance ?: continue
+                if (readyInstance.ready) {
+                    // 1. Prefer zero-size disabled container per Full Space Readback Mode spec.
+                    // 2. Fallback to hidden Portal-enabled Volumetric container if native createScene for
+                    //    face-mediapipe-pipeline's bundled frame_gltf rejects a 0x0x0 disabled container.
+                    val disabledSession = try {
+                        readyInstance.createSession(
+                            SpatialMLSession.InitInfo(
+                                imageWidth = VST_WIDTH,
+                                imageHeight = VST_HEIGHT,
+                                containerWidth = 0,
+                                containerHeight = 0,
+                                containerDepth = 0,
+                                containerType = SpatialMLSession.ContainerType.DISABLED,
+                            )
+                        )
+                    } catch (e: SpatialMLException) {
+                        Log.w(TAG, "Disabled container session rejected (${e.message}), falling back to volumetric")
+                        null
+                    }
+                    if (disabledSession != null) {
+                        try {
+                            loadedBundle = disabledSession.loadPipelinePackageFromAssets(PACKAGE_ASSET_ROOT)
+                            session = disabledSession
+                            break
+                        } catch (e: SpatialMLException) {
+                            Log.w(
+                                TAG,
+                                "Package load on DISABLED container failed (${e.message}); retrying with hidden VOLUMETRIC container"
+                            )
+                        }
+                    }
+
+                    val volumetricSession = readyInstance.createSession(
                         SpatialMLSession.InitInfo(
                             imageWidth = VST_WIDTH,
                             imageHeight = VST_HEIGHT,
-                            containerWidth = 0,
-                            containerHeight = 0,
-                            containerDepth = 0,
-                            containerType = SpatialMLSession.ContainerType.DISABLED,
-                        )
+                            containerWidth = 1000,
+                            containerHeight = 1000,
+                            containerDepth = 10,
+                            containerType = SpatialMLSession.ContainerType.VOLUMETRIC,
+                        ).addPortal()
                     )
-                    if (session != null) break
+                    if (volumetricSession != null) {
+                        val b = volumetricSession.loadPipelinePackageFromAssets(PACKAGE_ASSET_ROOT)
+                        // Explicitly hide the package's built-in glTF wireframe so only SpaceBubble's panel renders
+                        val frameScene = b.globalTensors["frame_gltf"]
+                        if (frameScene != null) {
+                            try {
+                                initWaitTask = volumetricSession.newPipeline().run {
+                                    switchSceneVisibility(frameScene, newLocalTensor(0.toByte()))
+                                    submit(emptyMap(), null, null)
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                        loadedBundle = b
+                        session = volumetricSession
+                        break
+                    }
                 }
                 if (attempt == 1) {
                     Log.w(TAG, "SpatialML service/session not ready on attempt 1; retrying once after 1.2s")
+                    loadedBundle = null
                     session = null
                     instance = null
                     delay(1_200L)
                 }
             }
-            val activeSession = session
-            if (activeSession == null) {
+            val bundle = loadedBundle
+            if (session == null || bundle == null) {
                 publishIfCurrent(
                     gen,
                     LiveFaceTrackFrame(
@@ -178,8 +239,6 @@ class SpatialMlFaceTracker(
                 return
             }
 
-            // Mandatory: load Pipeline Zoo package via Kotlin SDK package loader
-            val bundle = activeSession.loadPipelinePackageFromAssets(PACKAGE_ASSET_ROOT)
             val detection = bundle.pipelines["detection"]
                 ?: error("face-mediapipe-pipeline missing 'detection' pipeline")
             val display = bundle.pipelines["display"]
@@ -187,6 +246,7 @@ class SpatialMlFaceTracker(
             val framePoseTensor = bundle.globalTensors["frame_pose"]
                 ?: error("face-mediapipe-pipeline missing 'frame_pose' global tensor")
             val postDetTensor = bundle.globalTensors["post_det"]
+            val camMatrixTensor = bundle.globalTensors["vst_camera_matrix"]
 
             Log.i(
                 TAG,
@@ -202,12 +262,19 @@ class SpatialMlFaceTracker(
                 )
             )
 
-            var waitFor: Pipeline.RunTask? = null
+            var waitFor: Pipeline.RunTask? = initWaitTask
             var seq = 0L
             var consecutiveErrors = 0
             var lastValidPose: Vector3? = null
             var lastValidConfidence = 0f
+            var lastValidSeq = 0L
+            var lastValidCaptureMs = 0L
             var lastValidAtMs = 0L
+            var lastValidUsedStereo = false
+            var calibratedFocalPx = DEFAULT_VST_FOCAL_PX
+            var cachedCamIntrinsics: FloatArray? = null
+            var lastValidStereoZ = -1.55f
+            var lastValidStereoAtMs = 0L
 
             while (scope.isActive && gen == generation) {
                 val frameStart = SystemClock.elapsedRealtime()
@@ -217,36 +284,65 @@ class SpatialMlFaceTracker(
                     waitFor = dispTask
 
                     val poseMat = readFloatTensor(framePoseTensor, POSE_MAT_FLOATS)
-                    val score = if (postDetTensor != null) {
-                        val detVec = readFloatTensor(postDetTensor, POST_DET_FLOATS)
-                        detVec[4]
+                    val detVec = if (postDetTensor != null) {
+                        readFloatTensor(postDetTensor, POST_DET_FLOATS)
                     } else {
-                        1.0f
+                        null
+                    }
+                    if (cachedCamIntrinsics == null && camMatrixTensor != null) {
+                        val rawK = try {
+                            readFloatTensor(camMatrixTensor, CAM_MATRIX_FLOATS)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (rawK != null && rawK[0].isFinite() && rawK[0] > 120f) {
+                            cachedCamIntrinsics = rawK
+                        }
                     }
 
                     val now = SystemClock.elapsedRealtime()
-                    val parsed = decodeCameraFacePosition(poseMat, score)
-                    seq++
+                    val decoded = decodeCameraFacePosition(
+                        poseMat = poseMat,
+                        detVec = detVec,
+                        nowElapsedMs = now,
+                        lastStereoZ = lastValidStereoZ,
+                        lastStereoAtMs = lastValidStereoAtMs,
+                        focalPx = calibratedFocalPx,
+                        camMatrix = cachedCamIntrinsics,
+                    )
                     consecutiveErrors = 0
 
-                    if (parsed != null) {
-                        lastValidPose = parsed
-                        lastValidConfidence = score
+                    if (decoded != null) {
+                        seq++
+                        decoded.calibratedFocalSample?.let { instFocal ->
+                            calibratedFocalPx = calibratedFocalPx * 0.85f + instFocal * 0.15f
+                        }
+                        if (decoded.usedStereoDepth) {
+                            lastValidStereoZ = decoded.position.z
+                            lastValidStereoAtMs = now
+                        }
+                        lastValidPose = decoded.position
+                        lastValidConfidence = decoded.score
+                        lastValidSeq = seq
+                        lastValidCaptureMs = frameStart
                         lastValidAtMs = now
+                        lastValidUsedStereo = decoded.usedStereoDepth
+                        val depthTag = if (decoded.usedStereoDepth) "双目3D" else "2D框补帧"
                         publishIfCurrent(
                             gen,
                             LiveFaceTrackFrame(
                                 phase = SpatialMlTrackerPhase.TRACKING_FACE_LOCKED,
                                 hasFaceLock = true,
-                                cameraSpacePosition = parsed,
-                                confidence = score,
+                                cameraSpacePosition = decoded.position,
+                                confidence = decoded.score,
                                 sequence = seq,
+                                captureElapsedMs = frameStart,
                                 updatedAtMs = now,
-                                statusMessage = "真机 SpatialML 已锁定真人 3D 人头 (置信度 ${(score * 100).toInt()}%)",
+                                usedStereoDepth = decoded.usedStereoDepth,
+                                statusMessage = "已锁定人头 ($depthTag · 置信度 ${(decoded.score * 100).toInt()}%)",
                             )
                         )
                     } else if (lastValidPose != null && (now - lastValidAtMs) <= FACE_HOLD_MS) {
-                        // Brief hold window (500ms) avoids bubble flicker on single-frame blinks
                         publishIfCurrent(
                             gen,
                             LiveFaceTrackFrame(
@@ -254,9 +350,11 @@ class SpatialMlFaceTracker(
                                 hasFaceLock = true,
                                 cameraSpacePosition = lastValidPose,
                                 confidence = lastValidConfidence,
-                                sequence = seq,
+                                sequence = lastValidSeq,
+                                captureElapsedMs = lastValidCaptureMs,
                                 updatedAtMs = now,
-                                statusMessage = "真机 SpatialML 保持人头锚点…",
+                                usedStereoDepth = lastValidUsedStereo,
+                                statusMessage = "保持人头世界锚点…",
                             )
                         )
                     } else {
@@ -269,8 +367,9 @@ class SpatialMlFaceTracker(
                                 cameraSpacePosition = null,
                                 confidence = 0f,
                                 sequence = seq,
+                                captureElapsedMs = frameStart,
                                 updatedAtMs = now,
-                                statusMessage = "真机 SpatialML 运行中，等待人脸进入视野…",
+                                statusMessage = "SpatialML 运行中，等待人脸进入视野（气泡停留在原世界位置）",
                             )
                         )
                     }
@@ -282,7 +381,7 @@ class SpatialMlFaceTracker(
                         gen,
                         LiveFaceTrackFrame(
                             phase = SpatialMlTrackerPhase.PERMISSION_DENIED,
-                            statusMessage = "未获相机/空间回读授权，已停止回读并保持兜底模式",
+                            statusMessage = "未获相机/空间回读授权，请在系统设置开启相机与空间权限",
                         )
                     )
                     return
@@ -294,7 +393,7 @@ class SpatialMlFaceTracker(
                             gen,
                             LiveFaceTrackFrame(
                                 phase = SpatialMlTrackerPhase.PERMISSION_DENIED,
-                                statusMessage = "系统拒绝张量回读（需授权 CAMERA + SPATIAL_DATA），已切换兜底",
+                                statusMessage = "系统暂拒张量回读（需授权 CAMERA + SPATIAL_DATA）",
                             )
                         )
                         return
@@ -306,7 +405,7 @@ class SpatialMlFaceTracker(
                             gen,
                             LiveFaceTrackFrame(
                                 phase = SpatialMlTrackerPhase.UNAVAILABLE_FALLBACK,
-                                statusMessage = "SpatialML 连续异常 ($msg)，已回退 3D 仿真模式",
+                                statusMessage = "SpatialML 连续异常 ($msg)，气泡保持世界空间固定锚点",
                             )
                         )
                         return
@@ -320,7 +419,7 @@ class SpatialMlFaceTracker(
                             gen,
                             LiveFaceTrackFrame(
                                 phase = SpatialMlTrackerPhase.UNAVAILABLE_FALLBACK,
-                                statusMessage = "SpatialML 不可用 (${e.javaClass.simpleName})，已回退仿真模式",
+                                statusMessage = "SpatialML 异常 (${e.javaClass.simpleName})，气泡保持世界空间锚点",
                             )
                         )
                         return
@@ -339,7 +438,7 @@ class SpatialMlFaceTracker(
                 gen,
                 LiveFaceTrackFrame(
                     phase = SpatialMlTrackerPhase.UNAVAILABLE_FALLBACK,
-                    statusMessage = "当前环境不支持真机 SpatialML，已自动运行 3D 仿真模式",
+                    statusMessage = "SpatialML 初始化未就绪 (${e.javaClass.simpleName})，已启用世界空间锚点",
                 )
             )
         } finally {
@@ -361,25 +460,6 @@ class SpatialMlFaceTracker(
         }
     }
 
-    /**
-     * Decodes `face_display_pipeline.json`'s row-major 4x4 `frame_pose` matrix:
-     *   anchor[0] = scale (0.0001f sentinel when no face),
-     *   anchor[3] = px, anchor[7] = py, anchor[11] = pz (-6.0f sentinel when no face).
-     */
-    private fun decodeCameraFacePosition(poseMat: FloatArray, score: Float): Vector3? {
-        if (poseMat.size < POSE_MAT_FLOATS) return null
-        val scale = poseMat[0]
-        val px = poseMat[3]
-        val py = poseMat[7]
-        val pz = poseMat[11]
-        if (!scale.isFinite() || !px.isFinite() || !py.isFinite() || !pz.isFinite()) return null
-        if (score < MIN_FACE_SCORE) return null
-        if (scale < MIN_VALID_SCALE) return null
-        // Reject sentinel no-face pose (pz = -6.0f) and impossible near/far distances
-        if (pz > -0.22f || pz < -5.5f) return null
-        return Vector3(px, py, pz)
-    }
-
     private fun isPermissionError(message: String): Boolean {
         val lower = message.lowercase()
         return lower.contains("permission") ||
@@ -397,17 +477,116 @@ class SpatialMlFaceTracker(
     companion object {
         private const val TAG = "SpaceBubbleML"
         private const val PACKAGE_ASSET_ROOT = "SpatialML/face-mediapipe-pipeline"
-        private const val VST_WIDTH = 580
-        private const val VST_HEIGHT = 326
+        internal const val VST_WIDTH = 580
+        internal const val VST_HEIGHT = 326
+        internal const val DEFAULT_VST_FOCAL_PX = 315f
+        private const val TYPICAL_FACE_BOX_HEIGHT_M = 0.21f
         private const val POSE_MAT_FLOATS = 16
         private const val POST_DET_FLOATS = 21
-        private const val MIN_FACE_SCORE = 0.25f
-        private const val MIN_VALID_SCALE = 0.01f
+        private const val CAM_MATRIX_FLOATS = 9
+        private const val MIN_FACE_SCORE = 0.20f
+        private const val MIN_VALID_SCALE = 0.008f
         private const val SERVICE_READY_TIMEOUT_MS = 8_000L
         private const val READY_POLL_MS = 120L
         private const val FRAME_INTERVAL_MS = 50L // ~20 FPS for crisp head follow
-        private const val FACE_HOLD_MS = 1_800L // Hold last locked 3D head pose across blinks & brief head turns
+        private const val FACE_HOLD_MS = 1_200L // Brief camera-level hold; StageWorldFaceAnchor holds indefinitely in room space
         private const val ERROR_BACKOFF_MS = 350L
         private const val MAX_CONSECUTIVE_ERRORS = 6
+
+        /**
+         * Decodes `face_display_pipeline.json`'s row-major 4x4 `frame_pose` matrix:
+         *   anchor[0] = scale (0.0001f sentinel when no face),
+         *   anchor[3] = px, anchor[7] = py, anchor[11] = pz (-6.0f sentinel when no face, +0.02f when stereo pixel is 0).
+         *
+         * When `post_det` has a valid 2D face bounding box (`detVec[0..4]`) in `580x326` VST pixels
+         * but single-pixel stereo disparity momentarily returned 0 (`pz > -0.25f`), seamlessly recovers
+         * the 3D camera-space ray + calibrated pinhole/recent-stereo depth so conversational faces at 1.5-2.8m
+         * never drop tracking lock.
+         */
+        internal fun decodeCameraFacePosition(
+            poseMat: FloatArray,
+            detVec: FloatArray?,
+            nowElapsedMs: Long,
+            lastStereoZ: Float,
+            lastStereoAtMs: Long,
+            focalPx: Float = DEFAULT_VST_FOCAL_PX,
+            camMatrix: FloatArray? = null,
+        ): DecodedCameraFace? {
+            if (poseMat.size < POSE_MAT_FLOATS) return null
+            val score = detVec?.getOrNull(4)?.takeIf { it.isFinite() } ?: 1.0f
+            if (score < MIN_FACE_SCORE) return null
+
+            val x1 = detVec?.getOrNull(0) ?: 0f
+            val y1 = detVec?.getOrNull(1) ?: 0f
+            val x2 = detVec?.getOrNull(2) ?: 0f
+            val y2 = detVec?.getOrNull(3) ?: 0f
+            val boxW = x2 - x1
+            val boxH = y2 - y1
+            val hasValid2dBox = detVec != null &&
+                x1.isFinite() && y1.isFinite() && x2.isFinite() && y2.isFinite() &&
+                boxW >= 7f && boxH >= 7f
+
+            val scale = poseMat[0]
+            val px = poseMat[3]
+            val py = poseMat[7]
+            val pz = poseMat[11]
+            val stereoValid = scale.isFinite() && px.isFinite() && py.isFinite() && pz.isFinite() &&
+                scale >= MIN_VALID_SCALE && pz <= -0.25f && pz >= -5.2f
+
+            if (stereoValid) {
+                val focalSample = if (hasValid2dBox && boxH in 12f..280f) {
+                    ((boxH * (-pz)) / TYPICAL_FACE_BOX_HEIGHT_M).coerceIn(180f, 520f)
+                } else {
+                    null
+                }
+                return DecodedCameraFace(
+                    position = Vector3(px, py, pz),
+                    score = score,
+                    usedStereoDepth = true,
+                    calibratedFocalSample = focalSample,
+                )
+            }
+
+            // Single-pixel stereo disparity dropped out (e.g. smooth skin or 1.8m-2.8m distance),
+            // but 2D MediaPipe face detector locked onto the face box in 580x326 VST pixels!
+            if (hasValid2dBox) {
+                val u = (x1 + x2) * 0.5f
+                val v = (y1 + y2) * 0.5f
+                val kFx = camMatrix?.getOrNull(0)?.takeIf { it.isFinite() && it in 140f..620f }
+                val kFy = camMatrix?.getOrNull(4)?.takeIf { it.isFinite() && it in 140f..620f }
+                val fx = kFx ?: focalPx.coerceIn(180f, 520f)
+                val fy = kFy ?: fx
+                val cx = when {
+                    camMatrix != null && camMatrix.size >= 9 && camMatrix[2].isFinite() && camMatrix[2] in 140f..440f -> camMatrix[2]
+                    camMatrix != null && camMatrix.size >= 9 && camMatrix[6].isFinite() && camMatrix[6] in 140f..440f -> camMatrix[6]
+                    else -> VST_WIDTH * 0.5f
+                }
+                val cy = when {
+                    camMatrix != null && camMatrix.size >= 9 && camMatrix[5].isFinite() && camMatrix[5] in 70f..260f -> camMatrix[5]
+                    camMatrix != null && camMatrix.size >= 9 && camMatrix[7].isFinite() && camMatrix[7] in 70f..260f -> camMatrix[7]
+                    else -> VST_HEIGHT * 0.5f
+                }
+                val monoDepth = ((fy * TYPICAL_FACE_BOX_HEIGHT_M) / boxH.coerceAtLeast(9f))
+                    .coerceIn(0.45f, 3.60f)
+                val monoZ = -monoDepth
+                val estZ = if (lastStereoAtMs > 0L && (nowElapsedMs - lastStereoAtMs) <= 2_500L) {
+                    lastStereoZ * 0.65f + monoZ * 0.35f
+                } else {
+                    monoZ
+                }
+                val depthMeters = -estZ
+                val estX = ((u - cx) / fx) * depthMeters
+                val estY = -((v - cy) / fy) * depthMeters
+                if (estX.isFinite() && estY.isFinite() && estZ.isFinite()) {
+                    return DecodedCameraFace(
+                        position = Vector3(estX, estY, estZ),
+                        score = score,
+                        usedStereoDepth = false,
+                        calibratedFocalSample = null,
+                    )
+                }
+            }
+            return null
+        }
     }
 }

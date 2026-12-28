@@ -383,6 +383,7 @@ fun TranscriptConsoleWindow() {
                                                 SpaceBubbleStore.updateApiSettings { filled.settings }
                                                 if (SpaceBubbleStore.state.value.engine == TranslationEngine.OFFLINE_EDGE) {
                                                     SpaceBubbleStore.selectEngine(TranslationEngine.DOUBAO_CLOUD)
+                                                    ApiConfigStore.saveSelectedEngine(context, TranslationEngine.DOUBAO_CLOUD)
                                                 }
                                                 SpaceBubbleStore.updateStatusBanner(filled.bannerMessage)
                                                 trialFeedback = "已自动填入两个测试 API Key，支持多语种云端实时同传"
@@ -476,7 +477,7 @@ fun TranscriptConsoleWindow() {
                                         SpaceBubbleStore.selectDeepSeekAsrSource(source)
                                         ApiConfigStore.save(
                                             context,
-                                            state.apiSettings.copy(deepSeekAsrSource = source),
+                                            SpaceBubbleStore.state.value.apiSettings,
                                         )
                                     },
                                     colors = ChipsDefaults.chipColors(
@@ -536,7 +537,7 @@ fun TranscriptConsoleWindow() {
                                         SpaceBubbleStore.selectOfflineNmtTier(tier)
                                         ApiConfigStore.save(
                                             context,
-                                            state.apiSettings.copy(offlineNmtTier = tier),
+                                            SpaceBubbleStore.state.value.apiSettings,
                                         )
                                         LocalLlamaTranslator.refreshInstalledStatus(context)
                                         LocalLlamaTranslator.prewarmAsync(context, tier)
@@ -604,15 +605,22 @@ fun TranscriptConsoleWindow() {
                         }
 
                         val p = state.pose.smoothedPosition
-                        val permTag = if (state.cameraPermissionGranted) {
-                            "视觉权限就绪"
-                        } else {
-                            "待授 CAMERA"
+                        val permTag = when {
+                            state.cameraPermissionGranted && state.spatialDataPermissionGranted -> "相机+空间已授权"
+                            state.cameraPermissionGranted -> "待授SPATIAL_DATA"
+                            else -> "待授CAMERA"
                         }
+                        Text(
+                            text = state.spatialMlStatusNote,
+                            style = PicoTheme.typography.labelSmall,
+                            color = if (state.liveFaceLocked) tokens.liveGreen else tokens.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         Text(
                             text = String.format(
                                 Locale.US,
-                                "XYZ (%.2f, %.2f, %.2f)m · 防抖 %.1f→%.1fmm · %s",
+                                "世界坐标 (%.2f, %.2f, %.2f)m · 防抖 %.1f→%.1fmm · %s",
                                 p.x,
                                 p.y + state.pose.headOffsetY,
                                 p.z,
@@ -638,7 +646,17 @@ fun TranscriptConsoleWindow() {
                                     ),
                                 )
                             }
-                            if (!state.cameraPermissionGranted) {
+                            if (!state.isEmulator) {
+                                ButtonChip(
+                                    label = { Text("重置到眼前") },
+                                    onClick = { SpaceBubbleStore.requestWorldAnchorReset() },
+                                    colors = ChipsDefaults.chipColors(
+                                        backgroundColor = tokens.secondaryContainer,
+                                        contentColor = tokens.onSecondaryContainer,
+                                    ),
+                                )
+                            }
+                            if (!state.cameraPermissionGranted || !state.spatialDataPermissionGranted) {
                                 ButtonChip(
                                     label = { Text("授权视觉") },
                                     onClick = {

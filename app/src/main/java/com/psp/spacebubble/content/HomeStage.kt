@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -21,31 +22,31 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.pico.spatial.core.ecs.AnchorComponent
-import com.pico.spatial.core.ecs.AnchorEntity
 import com.pico.spatial.core.ecs.Entity
 import com.pico.spatial.core.ecs.ModelEntity
 import com.pico.spatial.core.ecs.SkeletonPoseComponent
 import com.pico.spatial.core.ecs.TransformComponent
-import com.pico.spatial.core.ecs.anchor.AnchorTarget
 import com.pico.spatial.core.ecs.resource.MeshResource
 import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.EulerAngles
-import com.pico.spatial.core.math.Quat
 import com.pico.spatial.core.math.Vector3
+import com.pico.spatial.tracking.hmd.HMDTrackingProvider
 import com.pico.spatial.ui.foundation.content.SpatialView
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.psp.spacebubble.BuildConfig
 import com.psp.spacebubble.audio.AsrResult
 import com.psp.spacebubble.audio.SenseVoiceAsrEngine
+import com.psp.spacebubble.spatial.HmdPoseHistory
 import com.psp.spacebubble.spatial.SpatialMlFaceTracker
 import com.psp.spacebubble.spatial.SpatialMlPipelineGuard
 import com.psp.spacebubble.spatial.SpatialMlTrackerPhase
 import com.psp.spacebubble.spatial.SpatialPermissionHelper
-import com.psp.spacebubble.spatial.SpatialPoseSmoother
 import com.psp.spacebubble.spatial.SpeakerMotionSimulator
+import com.psp.spacebubble.spatial.StageWorldFaceAnchor
+import com.psp.spacebubble.spatial.rotateVectorByQuat
 import com.psp.spacebubble.state.ApiConfigStore
+import com.psp.spacebubble.state.ApiSettings
 import com.psp.spacebubble.state.DeepSeekAsrSource
 import com.psp.spacebubble.state.DepthPreset
 import com.psp.spacebubble.state.ForeignLanguage
@@ -57,6 +58,9 @@ import com.psp.spacebubble.state.SpeakerSpatialPose
 import com.psp.spacebubble.state.TrackingSource
 import com.psp.spacebubble.state.TranslationDirection
 import com.psp.spacebubble.state.TranslationEngine
+import com.psp.spacebubble.state.hasEnoughSpeechForLivePreview
+import com.psp.spacebubble.state.isSkippedOwnVoiceToken
+import com.psp.spacebubble.state.isWrongTargetLanguageOutput
 import com.psp.spacebubble.state.resolveTurnDirection
 import com.psp.spacebubble.state.shouldFilterOwnVoiceForLockedDirection
 import com.psp.spacebubble.translation.DoubaoLiveStreamListener
@@ -75,6 +79,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.atan2
+import kotlin.math.sqrt
 
 private const val TAG = "SpaceBubble"
 private const val BUBBLE_PANEL_ID = "speaker_bubble_panel"
@@ -94,10 +99,8 @@ private class SpaceBubbleSceneOwner {
     var alexAvatarEntity: Entity? = null
     var linAvatarEntity: Entity? = null
     var haloRingEntity: Entity? = null
-    var cameraBubbleAnchor: AnchorEntity? = null
     var bubblePanelEntity: Entity? = null
     var dockPanelEntity: Entity? = null
-    var bubbleAttachedToCamera: Boolean = false
     var ringUnlitMat: UnlitMaterial? = null
 
     fun setSpeakerAccent(isEnSpeaker: Boolean) {
@@ -115,9 +118,7 @@ private class SpaceBubbleSceneOwner {
     }
 
     fun destroy() {
-        cameraBubbleAnchor?.destroy(true)
         sceneRoot?.destroy(true)
-        cameraBubbleAnchor = null
         sceneRoot = null
         speakerRoot = null
         alexAvatarEntity = null
@@ -125,7 +126,6 @@ private class SpaceBubbleSceneOwner {
         haloRingEntity = null
         bubblePanelEntity = null
         dockPanelEntity = null
-        bubbleAttachedToCamera = false
         ringUnlitMat = null
     }
 }
@@ -139,8 +139,32 @@ fun HomeStage() {
     val state by SpaceBubbleStore.state.collectAsState()
     val owner = remember { SpaceBubbleSceneOwner() }
     val motionSimulator = remember { SpeakerMotionSimulator() }
-    val realFaceSmoother = remember { SpatialPoseSmoother(alpha = 0.34f) }
+    val hmdPoseHistory = remember { HmdPoseHistory() }
+    val worldFaceAnchor = remember { StageWorldFaceAnchor() }
+    val hmdTrackingProvider = remember(state.isEmulator) {
+        if (!state.isEmulator) HMDTrackingProvider() else null
+    }
     val faceTracker = remember(context) { SpatialMlFaceTracker(context.applicationContext) }
+
+    suspend fun ensureCloudTrialKeysIfMissing(targetEngine: TranslationEngine): ApiSettings {
+        val cur = SpaceBubbleStore.state.value.apiSettings
+        val needsDoubao = targetEngine == TranslationEngine.DOUBAO_CLOUD ||
+            (targetEngine == TranslationEngine.DEEPSEEK_CLOUD &&
+                cur.deepSeekAsrSource == DeepSeekAsrSource.CLOUD_STREAMING)
+        val needsDeepSeek = targetEngine == TranslationEngine.DEEPSEEK_CLOUD
+        val missingRequired = (needsDoubao && cur.doubaoApiKey.isBlank()) ||
+            (needsDeepSeek && cur.deepSeekApiKey.isBlank())
+        if (!missingRequired || !ApiConfigStore.isPicoSpatialDevice(context)) {
+            return cur
+        }
+        SpaceBubbleStore.updateStatusBanner("正在为 PICO 设备自动配置云端测试密钥…")
+        val res = ApiConfigStore.fetchContestTrialConfig(context, cur)
+        return res.getOrNull()?.let { filled ->
+            SpaceBubbleStore.updateApiSettings { filled.settings }
+            SpaceBubbleStore.updateStatusBanner(filled.bannerMessage)
+            filled.settings
+        } ?: cur
+    }
 
     fun handleAsrAndTranslate(asr: AsrResult, existingBubbleId: Long? = null) {
         val snap = SpaceBubbleStore.state.value
@@ -190,11 +214,12 @@ fun HomeStage() {
             )
         }
         scope.launch {
+            val latestSettings = ensureCloudTrialKeysIfMissing(snap.engine)
             val outcome = TranslationRouter.translate(
                 text = asr.text,
                 sourceLang = asr.detectedLang,
                 engine = snap.engine,
-                settings = snap.apiSettings,
+                settings = latestSettings,
                 onStreamDelta = { partial, ttftMs ->
                     SpaceBubbleStore.updateBubbleTranslation(
                         id = msgId,
@@ -454,16 +479,19 @@ fun HomeStage() {
     val liveTurnToBubbleId = remember { ConcurrentHashMap<Long, Long>() }
     val filteredTurnIds = remember { ConcurrentHashMap.newKeySet<Long>() }
     var activeMicRoute by remember { mutableStateOf(ActiveMicRoute.NONE) }
+    var micRouteGeneration by remember { mutableIntStateOf(0) }
     var micPermRetryNonce by remember { mutableIntStateOf(0) }
 
     fun resolveDesiredMicRoute(snap: SpaceBubbleUiState): ActiveMicRoute {
         return when {
-            snap.engine == TranslationEngine.DOUBAO_CLOUD && snap.apiSettings.doubaoApiKey.isNotBlank() ->
+            snap.engine == TranslationEngine.DOUBAO_CLOUD &&
+                snap.apiSettings.doubaoApiKey.isNotBlank() &&
+                !DoubaoSeedRealtimeClient.isRecentlyUnreachable(15_000L) ->
                 ActiveMicRoute.DOUBAO_FULL_DUPLEX
             snap.engine == TranslationEngine.DEEPSEEK_CLOUD &&
                 snap.apiSettings.deepSeekAsrSource == DeepSeekAsrSource.CLOUD_STREAMING &&
                 snap.apiSettings.doubaoApiKey.isNotBlank() &&
-                !DoubaoSeedRealtimeClient.isRecentlyUnreachable() ->
+                !DoubaoSeedRealtimeClient.isRecentlyUnreachable(20_000L) ->
                 ActiveMicRoute.DEEPSEEK_CLOUD_ASR
             else ->
                 ActiveMicRoute.LOCAL_ZIPFORMER
@@ -504,7 +532,10 @@ fun HomeStage() {
                 )
                 val bid = activeBubbleRef[0]
                 if (bid == null) {
-                    activeBubbleRef[0] = SpaceBubbleStore.pushBubble(
+                    if (!hasEnoughSpeechForLivePreview(partialText)) {
+                        return@startMicCapture
+                    }
+                    val createdId = SpaceBubbleStore.pushBubble(
                         speaker = plan.speaker,
                         originalText = partialText,
                         translatedText = "边说边识中…",
@@ -515,6 +546,9 @@ fun HomeStage() {
                         directionLabel = plan.directionLabel,
                         unhideIfDismissed = true,
                     )
+                    if (createdId > 0L) {
+                        activeBubbleRef[0] = createdId
+                    }
                 } else {
                     SpaceBubbleStore.updateBubbleTranslation(
                         id = bid,
@@ -539,7 +573,10 @@ fun HomeStage() {
     }
 
     fun stopMicSession(bannerMessage: String = "已停止麦克风收音") {
+        micRouteGeneration++
         activeMicRoute = ActiveMicRoute.NONE
+        liveTurnToBubbleId.clear()
+        filteredTurnIds.clear()
         SenseVoiceAsrEngine.stopMicCapture()
         DoubaoSeedRealtimeClient.setLiveMicActive(false)
         DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(false)
@@ -547,54 +584,39 @@ fun HomeStage() {
         SpaceBubbleStore.setListeningMic(false, bannerMessage)
     }
 
-    fun startMicSessionForCurrentConfig() {
-        val perms = SpatialPermissionHelper.snapshot(context)
-        if (!perms.audioGranted) {
-            val prompted = SpatialPermissionHelper.requestAudioPermission(context)
-            activeMicRoute = ActiveMicRoute.NONE
-            SpaceBubbleStore.setListeningMic(
-                false,
-                if (prompted) "请在系统弹窗中允许麦克风录音权限…" else "未授予麦克风录音权限，请在系统设置中开启",
-            )
-            if (prompted) {
-                micPermRetryNonce++
-            }
-            return
-        }
-
-        val snap = SpaceBubbleStore.state.value
+    fun launchResolvedMicRoute(snap: SpaceBubbleUiState) {
+        val routeGen = ++micRouteGeneration
         val desired = resolveDesiredMicRoute(snap)
         activeMicRoute = desired
+        // Always stop any previous mic capture synchronously so AudioRecord never overlaps during cloud WS handshake
+        SenseVoiceAsrEngine.stopMicCapture()
+        DoubaoSeedRealtimeClient.setLiveMicActive(false)
+        DoubaoSeedRealtimeClient.setLiveListener(null)
+        liveTurnToBubbleId.clear()
+        filteredTurnIds.clear()
 
         when (desired) {
             ActiveMicRoute.DOUBAO_FULL_DUPLEX -> {
                 SpaceBubbleStore.setListeningMic(true, "正在连接豆包全双工长连接…")
-                DoubaoSeedRealtimeClient.setLiveMicActive(false)
                 DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(false)
                 DoubaoSeedRealtimeClient.setLiveListener(object : DoubaoLiveStreamListener {
                     override fun onConnectionState(connected: Boolean, detail: String) {
+                        if (routeGen != micRouteGeneration) return
                         SpaceBubbleStore.updateStatusBanner(detail)
                     }
 
                     override fun onTurnStarted(turnId: Long, itemId: String) {
-                        liveTurnToBubbleId.computeIfAbsent(turnId) {
-                            val curSnap = SpaceBubbleStore.state.value
-                            SpaceBubbleStore.pushBubble(
-                                speaker = curSnap.activeSpeaker,
-                                originalText = "正在收音识别…",
-                                translatedText = "实时同传中…",
-                                engineLabel = "豆包全双工长连接",
-                                latencyMs = 0L,
-                                isStreaming = true,
-                                unhideIfDismissed = false,
-                            )
-                        }
+                        // Never push a blank placeholder bubble on server round start!
+                        // Doubao emits round N+1 transcription.started ~30ms after round N finishes;
+                        // pushing a placeholder here would wipe out the completed translation immediately.
                     }
 
                     override fun onLiveTranscript(turnId: Long, itemId: String, transcript: String, detectedLang: String) {
+                        if (routeGen != micRouteGeneration) return
                         val curCfg = SpaceBubbleStore.state.value.apiSettings
                         if (shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection)) {
                             filteredTurnIds.add(turnId)
+                            DoubaoSeedRealtimeClient.cancelActiveResponse()
                             val oldBid = liveTurnToBubbleId.remove(turnId)
                             val msg = "已过滤本方说话声（当前锁定：${curCfg.translationDirection.dockLabel(curCfg.foreignLanguage)}）"
                             if (oldBid != null) {
@@ -604,10 +626,14 @@ fun HomeStage() {
                             }
                             return
                         }
+                        if (!hasEnoughSpeechForLivePreview(transcript) && !liveTurnToBubbleId.containsKey(turnId)) {
+                            return
+                        }
                         filteredTurnIds.remove(turnId)
                         val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
-                        val bid = liveTurnToBubbleId.computeIfAbsent(turnId) {
-                            SpaceBubbleStore.pushBubble(
+                        val existingBid = liveTurnToBubbleId[turnId]
+                        if (existingBid == null) {
+                            val created = SpaceBubbleStore.pushBubble(
                                 speaker = plan.speaker,
                                 originalText = transcript,
                                 translatedText = "实时同传中…",
@@ -618,24 +644,65 @@ fun HomeStage() {
                                 directionLabel = plan.directionLabel,
                                 unhideIfDismissed = true,
                             )
+                            if (created > 0L) {
+                                liveTurnToBubbleId[turnId] = created
+                            }
+                        } else {
+                            SpaceBubbleStore.updateBubbleTranslation(
+                                id = existingBid,
+                                translatedText = "实时同传中…",
+                                latencyMs = 0L,
+                                engineLabel = "豆包全双工 · 边说边译",
+                                isStreaming = true,
+                                originalText = transcript,
+                                speaker = plan.speaker,
+                                roleLabel = plan.roleLabel,
+                                directionLabel = plan.directionLabel,
+                                unhideIfDismissed = true,
+                            )
                         }
-                        SpaceBubbleStore.updateBubbleTranslation(
-                            id = bid,
-                            translatedText = SpaceBubbleStore.state.value.activeBubble?.translatedText ?: "实时同传中…",
-                            latencyMs = SpaceBubbleStore.state.value.activeBubble?.latencyMs ?: 0L,
-                            engineLabel = "豆包全双工 · 边说边译",
-                            isStreaming = true,
-                            originalText = transcript,
-                            speaker = plan.speaker,
-                            roleLabel = plan.roleLabel,
-                            directionLabel = plan.directionLabel,
-                            unhideIfDismissed = true,
-                        )
                     }
 
                     override fun onLiveTranslationDelta(turnId: Long, partialText: String, ttftMs: Long) {
-                        if (turnId in filteredTurnIds) return
-                        val bid = liveTurnToBubbleId[turnId] ?: return
+                        if (routeGen != micRouteGeneration) return
+                        if (turnId in filteredTurnIds || isSkippedOwnVoiceToken(partialText)) return
+                        val curCfg = SpaceBubbleStore.state.value.apiSettings
+                        if (isWrongTargetLanguageOutput(partialText, curCfg.foreignLanguage, curCfg.translationDirection, isFinal = false)) {
+                            filteredTurnIds.add(turnId)
+                            DoubaoSeedRealtimeClient.cancelActiveResponse()
+                            val oldBid = liveTurnToBubbleId.remove(turnId)
+                            val msg = "已过滤本方说话声（当前锁定：${curCfg.translationDirection.dockLabel(curCfg.foreignLanguage)}）"
+                            if (oldBid != null) {
+                                SpaceBubbleStore.discardProvisionalBubble(oldBid, msg)
+                            } else {
+                                SpaceBubbleStore.updateStatusBanner(msg)
+                            }
+                            return
+                        }
+                        val plan = resolveTurnDirection(
+                            detectedLangCode = curCfg.foreignLanguage.code,
+                            foreignLang = curCfg.foreignLanguage,
+                            direction = curCfg.translationDirection,
+                        )
+                        val bid = liveTurnToBubbleId[turnId] ?: run {
+                            val created = SpaceBubbleStore.pushBubble(
+                                speaker = plan.speaker,
+                                originalText = "同传听译中…",
+                                translatedText = partialText,
+                                engineLabel = "豆包全双工 · ${ttftMs}ms",
+                                latencyMs = ttftMs,
+                                isStreaming = true,
+                                roleLabel = plan.roleLabel,
+                                directionLabel = plan.directionLabel,
+                                unhideIfDismissed = true,
+                            )
+                            if (created > 0L) {
+                                liveTurnToBubbleId[turnId] = created
+                                created
+                            } else {
+                                return
+                            }
+                        }
                         SpaceBubbleStore.updateBubbleTranslation(
                             id = bid,
                             translatedText = partialText,
@@ -655,108 +722,125 @@ fun HomeStage() {
                         totalMs: Long,
                         warm: Boolean,
                     ) {
+                        if (routeGen != micRouteGeneration) return
                         val curCfg = SpaceBubbleStore.state.value.apiSettings
                         if (turnId in filteredTurnIds ||
-                            (transcript.isNotBlank() && shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection))
+                            isSkippedOwnVoiceToken(translatedText) ||
+                            (transcript.isNotBlank() && shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection)) ||
+                            isWrongTargetLanguageOutput(translatedText, curCfg.foreignLanguage, curCfg.translationDirection, isFinal = true)
                         ) {
                             filteredTurnIds.remove(turnId)
                             val oldBid = liveTurnToBubbleId.remove(turnId)
                             val msg = "已过滤本方说话声（当前锁定：${curCfg.translationDirection.dockLabel(curCfg.foreignLanguage)}）"
                             if (oldBid != null) {
                                 SpaceBubbleStore.discardProvisionalBubble(oldBid, msg)
+                            } else {
+                                SpaceBubbleStore.updateStatusBanner(msg)
                             }
                             return
                         }
                         val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
-                        val bid = liveTurnToBubbleId.computeIfAbsent(turnId) {
+                        val existingBid = liveTurnToBubbleId.remove(turnId)
+                        if (existingBid == null) {
                             SpaceBubbleStore.pushBubble(
                                 speaker = plan.speaker,
-                                originalText = transcript,
+                                originalText = transcript.ifEmpty { "（豆包实时语音）" },
                                 translatedText = translatedText,
-                                engineLabel = "豆包全双工 · ${ttftMs}ms",
+                                engineLabel = "豆包全双工 (${if (warm) "热连接" else "首帧"}) · ${ttftMs}ms",
                                 latencyMs = ttftMs,
                                 isStreaming = false,
                                 roleLabel = plan.roleLabel,
                                 directionLabel = plan.directionLabel,
                                 unhideIfDismissed = true,
                             )
+                        } else {
+                            SpaceBubbleStore.updateBubbleTranslation(
+                                id = existingBid,
+                                translatedText = translatedText,
+                                latencyMs = ttftMs,
+                                engineLabel = "豆包全双工 (${if (warm) "热连接" else "首帧"}) · ${ttftMs}ms",
+                                isStreaming = false,
+                                originalText = transcript.ifEmpty { null },
+                                speaker = plan.speaker,
+                                roleLabel = plan.roleLabel,
+                                directionLabel = plan.directionLabel,
+                                unhideIfDismissed = true,
+                            )
                         }
-                        SpaceBubbleStore.updateBubbleTranslation(
-                            id = bid,
-                            translatedText = translatedText,
-                            latencyMs = ttftMs,
-                            engineLabel = "豆包全双工 (${if (warm) "热连接" else "首帧"}) · ${ttftMs}ms",
-                            isStreaming = false,
-                            originalText = transcript.ifEmpty { null },
-                            speaker = plan.speaker,
-                            roleLabel = plan.roleLabel,
-                            directionLabel = plan.directionLabel,
-                            unhideIfDismissed = true,
-                        )
                     }
 
                     override fun onLiveSocketLost(reason: String) {
-                        if (activeMicRoute == ActiveMicRoute.DOUBAO_FULL_DUPLEX) {
+                        if (routeGen == micRouteGeneration && activeMicRoute == ActiveMicRoute.DOUBAO_FULL_DUPLEX) {
                             scope.launch {
-                                startLocalZipformerMic("豆包连接波动，已自动切至本地流式 + DeepSeek 极速互备")
+                                startLocalZipformerMic("豆包多次重连未通，已切至本地流式 + DeepSeek 互备")
                             }
                         }
                     }
                 })
 
                 scope.launch {
-                    val (ok, _) = DoubaoSeedRealtimeClient.ensureConnected(snap.apiSettings)
+                    val freshSettings = ensureCloudTrialKeysIfMissing(TranslationEngine.DOUBAO_CLOUD)
+                    if (routeGen != micRouteGeneration || !SpaceBubbleStore.state.value.isListeningMic) return@launch
+                    var (ok, _) = DoubaoSeedRealtimeClient.ensureConnected(freshSettings)
+                    if (!ok && routeGen == micRouteGeneration && activeMicRoute == ActiveMicRoute.DOUBAO_FULL_DUPLEX) {
+                        SpaceBubbleStore.updateStatusBanner("豆包首次握手重试中…")
+                        delay(600L)
+                        if (routeGen == micRouteGeneration && SpaceBubbleStore.state.value.isListeningMic) {
+                            ok = DoubaoSeedRealtimeClient.ensureConnected(freshSettings).first
+                        }
+                    }
+                    if (routeGen != micRouteGeneration || !SpaceBubbleStore.state.value.isListeningMic) return@launch
                     if (ok && activeMicRoute == ActiveMicRoute.DOUBAO_FULL_DUPLEX) {
                         DoubaoSeedRealtimeClient.setLiveMicActive(true)
                         SenseVoiceAsrEngine.startLivePcm100msStream(
                             scope = scope,
-                            onStatus = { status -> SpaceBubbleStore.updateStatusBanner(status) },
+                            onStatus = { status ->
+                                if (routeGen == micRouteGeneration) SpaceBubbleStore.updateStatusBanner(status)
+                            },
                             onChunk100ms = { pcm -> DoubaoSeedRealtimeClient.sendLiveAudioChunk(pcm) },
                         )
                     } else if (!ok && activeMicRoute == ActiveMicRoute.DOUBAO_FULL_DUPLEX) {
-                        startLocalZipformerMic("豆包长连接不可用，已自动切回内置端侧流式收音")
+                        startLocalZipformerMic("豆包长连接不可达，已切回内置端侧流式收音")
                     }
                 }
             }
 
             ActiveMicRoute.DEEPSEEK_CLOUD_ASR -> {
                 SpaceBubbleStore.setListeningMic(true, "正在连接云端流式 ASR → DeepSeek…")
-                DoubaoSeedRealtimeClient.setLiveMicActive(false)
                 DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(true)
                 DoubaoSeedRealtimeClient.setLiveListener(object : DoubaoLiveStreamListener {
                     override fun onConnectionState(connected: Boolean, detail: String) {
+                        if (routeGen != micRouteGeneration) return
                         SpaceBubbleStore.updateStatusBanner(detail)
                     }
 
                     override fun onTurnStarted(turnId: Long, itemId: String) {
-                        liveTurnToBubbleId.computeIfAbsent(turnId) {
-                            SpaceBubbleStore.pushBubble(
-                                speaker = SpaceBubbleStore.state.value.activeSpeaker,
-                                originalText = "云端流式识别中…",
-                                translatedText = "边说边识中…",
-                                engineLabel = "DeepSeek · 云端流式ASR",
-                                latencyMs = 0L,
-                                isStreaming = true,
-                                unhideIfDismissed = false,
-                            )
-                        }
+                        // Never push a blank placeholder bubble on server round start!
                     }
 
                     override fun onLiveTranscript(turnId: Long, itemId: String, transcript: String, detectedLang: String) {
+                        if (routeGen != micRouteGeneration) return
                         val curCfg = SpaceBubbleStore.state.value.apiSettings
                         if (shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection)) {
                             filteredTurnIds.add(turnId)
+                            DoubaoSeedRealtimeClient.cancelActiveResponse()
                             val oldBid = liveTurnToBubbleId.remove(turnId)
                             val msg = "已过滤本方说话声（当前锁定：${curCfg.translationDirection.dockLabel(curCfg.foreignLanguage)}）"
                             if (oldBid != null) {
                                 SpaceBubbleStore.discardProvisionalBubble(oldBid, msg)
+                            } else {
+                                SpaceBubbleStore.updateStatusBanner(msg)
                             }
+                            return
+                        }
+                        if (!hasEnoughSpeechForLivePreview(transcript) && !liveTurnToBubbleId.containsKey(turnId)) {
                             return
                         }
                         filteredTurnIds.remove(turnId)
                         val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
-                        val bid = liveTurnToBubbleId.computeIfAbsent(turnId) {
-                            SpaceBubbleStore.pushBubble(
+                        val existingBid = liveTurnToBubbleId[turnId]
+                        if (existingBid == null) {
+                            val created = SpaceBubbleStore.pushBubble(
                                 speaker = plan.speaker,
                                 originalText = transcript,
                                 translatedText = "边说边识中…",
@@ -767,19 +851,23 @@ fun HomeStage() {
                                 directionLabel = plan.directionLabel,
                                 unhideIfDismissed = true,
                             )
+                            if (created > 0L) {
+                                liveTurnToBubbleId[turnId] = created
+                            }
+                        } else {
+                            SpaceBubbleStore.updateBubbleTranslation(
+                                id = existingBid,
+                                translatedText = "边说边识中…",
+                                latencyMs = 0L,
+                                engineLabel = "DeepSeek · 云端流式ASR",
+                                isStreaming = true,
+                                originalText = transcript,
+                                speaker = plan.speaker,
+                                roleLabel = plan.roleLabel,
+                                directionLabel = plan.directionLabel,
+                                unhideIfDismissed = true,
+                            )
                         }
-                        SpaceBubbleStore.updateBubbleTranslation(
-                            id = bid,
-                            translatedText = "边说边识中…",
-                            latencyMs = 0L,
-                            engineLabel = "DeepSeek · 云端流式ASR",
-                            isStreaming = true,
-                            originalText = transcript,
-                            speaker = plan.speaker,
-                            roleLabel = plan.roleLabel,
-                            directionLabel = plan.directionLabel,
-                            unhideIfDismissed = true,
-                        )
                     }
 
                     override fun onLiveAsrFinalized(
@@ -789,8 +877,19 @@ fun HomeStage() {
                         tailLatencyMs: Long,
                         warm: Boolean,
                     ) {
-                        filteredTurnIds.remove(turnId)
+                        if (routeGen != micRouteGeneration) return
+                        val wasFiltered = filteredTurnIds.remove(turnId)
                         val bid = liveTurnToBubbleId.remove(turnId)
+                        val curCfg = SpaceBubbleStore.state.value.apiSettings
+                        if (wasFiltered || shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection)) {
+                            if (bid != null) {
+                                SpaceBubbleStore.discardProvisionalBubble(
+                                    bid,
+                                    "已过滤本方说话声（当前锁定：${curCfg.translationDirection.dockLabel(curCfg.foreignLanguage)}）",
+                                )
+                            }
+                            return
+                        }
                         handleAsrAndTranslate(
                             asr = AsrResult(
                                 text = transcript,
@@ -806,7 +905,7 @@ fun HomeStage() {
                     }
 
                     override fun onLiveSocketLost(reason: String) {
-                        if (activeMicRoute == ActiveMicRoute.DEEPSEEK_CLOUD_ASR) {
+                        if (routeGen == micRouteGeneration && activeMicRoute == ActiveMicRoute.DEEPSEEK_CLOUD_ASR) {
                             scope.launch {
                                 startLocalZipformerMic("云端 ASR 波动，已无感切换至本地极速流式 → DeepSeek")
                             }
@@ -815,16 +914,28 @@ fun HomeStage() {
                 })
 
                 scope.launch {
-                    val (ok, _) = DoubaoSeedRealtimeClient.ensureConnected(snap.apiSettings)
+                    val freshSettings = ensureCloudTrialKeysIfMissing(TranslationEngine.DEEPSEEK_CLOUD)
+                    if (routeGen != micRouteGeneration || !SpaceBubbleStore.state.value.isListeningMic) return@launch
+                    var (ok, _) = DoubaoSeedRealtimeClient.ensureConnected(freshSettings)
+                    if (!ok && routeGen == micRouteGeneration && activeMicRoute == ActiveMicRoute.DEEPSEEK_CLOUD_ASR) {
+                        delay(500L)
+                        if (routeGen == micRouteGeneration && SpaceBubbleStore.state.value.isListeningMic) {
+                            ok = DoubaoSeedRealtimeClient.ensureConnected(freshSettings).first
+                        }
+                    }
+                    if (routeGen != micRouteGeneration || !SpaceBubbleStore.state.value.isListeningMic) return@launch
                     if (ok && activeMicRoute == ActiveMicRoute.DEEPSEEK_CLOUD_ASR) {
                         DoubaoSeedRealtimeClient.setLiveMicActive(true)
                         SenseVoiceAsrEngine.startLivePcm100msStream(
                             scope = scope,
-                            onStatus = { SpaceBubbleStore.updateStatusBanner("云端流式 ASR → DeepSeek 无思考实时同传中…") },
+                            onStatus = {
+                                if (routeGen == micRouteGeneration) {
+                                    SpaceBubbleStore.updateStatusBanner("云端流式 ASR → DeepSeek 无思考实时同传中…")
+                                }
+                            },
                             onChunk100ms = { pcm -> DoubaoSeedRealtimeClient.sendLiveAudioChunk(pcm) },
                         )
                     } else if (!ok && activeMicRoute == ActiveMicRoute.DEEPSEEK_CLOUD_ASR) {
-                        // Cloud ASR unavailable (e.g. offline): fall back seamlessly to built-in Zipformer Small
                         startLocalZipformerMic("云端 ASR 不可用，已自动切回内置 Zipformer Small")
                     }
                 }
@@ -836,11 +947,49 @@ fun HomeStage() {
         }
     }
 
+    fun startMicSessionForCurrentConfig() {
+        val perms = SpatialPermissionHelper.snapshot(context)
+        if (!perms.audioGranted) {
+            val prompted = SpatialPermissionHelper.requestAudioPermission(context)
+            activeMicRoute = ActiveMicRoute.NONE
+            SpaceBubbleStore.setListeningMic(
+                false,
+                if (prompted) "请在系统弹窗中允许麦克风录音权限…" else "未授予麦克风录音权限，请在系统设置中开启",
+            )
+            if (prompted) {
+                micPermRetryNonce++
+            }
+            return
+        }
+
+        val initialSnap = SpaceBubbleStore.state.value
+        val needsAutoKey = (initialSnap.engine == TranslationEngine.DOUBAO_CLOUD && initialSnap.apiSettings.doubaoApiKey.isBlank()) ||
+            (initialSnap.engine == TranslationEngine.DEEPSEEK_CLOUD &&
+                (initialSnap.apiSettings.deepSeekApiKey.isBlank() ||
+                    (initialSnap.apiSettings.deepSeekAsrSource == DeepSeekAsrSource.CLOUD_STREAMING &&
+                        initialSnap.apiSettings.doubaoApiKey.isBlank())))
+        if (needsAutoKey && ApiConfigStore.isPicoSpatialDevice(context)) {
+            val waitGen = ++micRouteGeneration
+            SenseVoiceAsrEngine.stopMicCapture()
+            SpaceBubbleStore.setListeningMic(true, "正在自动获取云端测试密钥并建立同传连接…")
+            scope.launch {
+                ensureCloudTrialKeysIfMissing(initialSnap.engine)
+                if (waitGen == micRouteGeneration && SpaceBubbleStore.state.value.isListeningMic) {
+                    launchResolvedMicRoute(SpaceBubbleStore.state.value)
+                }
+            }
+            return
+        }
+
+        launchResolvedMicRoute(initialSnap)
+    }
+
     fun toggleMicrophone() {
         val currentlyListening = SpaceBubbleStore.state.value.isListeningMic
         if (currentlyListening) {
             stopMicSession()
         } else {
+            DoubaoSeedRealtimeClient.clearUnreachableCooldown()
             startMicSessionForCurrentConfig()
         }
     }
@@ -885,29 +1034,44 @@ fun HomeStage() {
         }
     }
 
-    // Auto-prewarm persistent Doubao WebSocket for both Doubao E2E and DeepSeek Cloud Streaming ASR
-    LaunchedEffect(
-        state.engine,
-        state.apiSettings.doubaoApiKey,
-        state.apiSettings.deepSeekAsrSource,
-        state.apiSettings.foreignLanguage,
-        state.apiSettings.translationDirection,
-    ) {
-        val needsDoubaoWs = state.engine == TranslationEngine.DOUBAO_CLOUD ||
-            (state.engine == TranslationEngine.DEEPSEEK_CLOUD &&
-                state.apiSettings.deepSeekAsrSource == DeepSeekAsrSource.CLOUD_STREAMING)
-        if (needsDoubaoWs && state.apiSettings.doubaoApiKey.isNotBlank() && !state.isListeningMic) {
-            val (ok, wasWarm) = DoubaoSeedRealtimeClient.ensureConnected(state.apiSettings)
-            if (ok && !wasWarm) {
-                val lang = state.apiSettings.foreignLanguage
-                val dir = state.apiSettings.translationDirection
-                val readyMsg = if (state.engine == TranslationEngine.DOUBAO_CLOUD) {
-                    "豆包全双工长连接已就绪（${dir.chipLabel(lang)} · 零握手延迟）"
-                } else {
-                    "豆包多语种云端 ASR 长连接已就绪（DeepSeek 零握手）"
-                }
-                SpaceBubbleStore.updateStatusBanner(readyMsg)
-            }
+    // Automatically promote queued completed translations right after the 1.45s readability hold window
+    LaunchedEffect(state.history, state.activeBubble) {
+        val waitMs = SpaceBubbleStore.remainingHoldMsForPending()
+        if (waitMs > 0L) {
+            delay(waitMs + 30L)
+        }
+        SpaceBubbleStore.promotePendingBubbleIfReady()
+    }
+
+    // Auto-fetch PICO contest trial keys whenever user switches to Doubao or DeepSeek without keys configured
+    LaunchedEffect(state.engine) {
+        if (state.engine == TranslationEngine.DOUBAO_CLOUD || state.engine == TranslationEngine.DEEPSEEK_CLOUD) {
+            ensureCloudTrialKeysIfMissing(state.engine)
+        }
+    }
+
+    // Reset world-space fallback bubble anchor whenever user explicitly requests reset or changes depth before first face lock
+    LaunchedEffect(state.worldAnchorResetNonce) {
+        if (state.worldAnchorResetNonce > 0) {
+            worldFaceAnchor.resetToFrontOfViewer(
+                viewerPose = hmdPoseHistory.latest(),
+                depthMeters = state.depthPreset.zMeters,
+                currentSequence = faceTracker.trackState.value.sequence,
+            )
+        }
+    }
+
+    LaunchedEffect(state.depthPreset) {
+        if (!state.isEmulator && !worldFaceAnchor.hasEverLockedFace()) {
+            worldFaceAnchor.resetToFrontOfViewer(hmdPoseHistory.latest(), state.depthPreset.zMeters)
+        }
+    }
+
+    // Manage real-device HMDTrackingProvider lifecycle for capture-time Stage world-space face registration
+    DisposableEffect(hmdTrackingProvider) {
+        hmdTrackingProvider?.start()
+        onDispose {
+            hmdTrackingProvider?.stop()
         }
     }
 
@@ -920,8 +1084,25 @@ fun HomeStage() {
 
     // Initialize runtime API prefs (never hardcoded), SpatialML tracker, llama.cpp NMT & Zipformer ASR at startup
     LaunchedEffect(Unit) {
-        val savedApi = ApiConfigStore.load(context)
+        var savedApi = ApiConfigStore.load(context)
+        val savedEngine = ApiConfigStore.loadSavedEngine(context)
         SpaceBubbleStore.updateApiSettings { savedApi }
+        if (savedEngine != null) {
+            SpaceBubbleStore.selectEngine(savedEngine)
+        }
+        if (savedApi.doubaoApiKey.isBlank() && savedApi.deepSeekApiKey.isBlank() && ApiConfigStore.isPicoSpatialDevice(context)) {
+            ApiConfigStore.fetchContestTrialConfig(context, savedApi).getOrNull()?.let { filled ->
+                savedApi = filled.settings
+                SpaceBubbleStore.updateApiSettings { savedApi }
+            }
+        }
+        // On PICO devices with cloud keys ready and no prior explicit engine choice, default to Doubao real-time
+        if (savedEngine == null && ApiConfigStore.isPicoSpatialDevice(context)) {
+            when {
+                savedApi.doubaoApiKey.isNotBlank() -> SpaceBubbleStore.selectEngine(TranslationEngine.DOUBAO_CLOUD)
+                savedApi.deepSeekApiKey.isNotBlank() -> SpaceBubbleStore.selectEngine(TranslationEngine.DEEPSEEK_CLOUD)
+            }
+        }
         LocalLlamaTranslator.init(context)
         if (LocalLlamaTranslator.hasAnyInstalledModel()) {
             LocalLlamaTranslator.prewarmAsync(context, savedApi.offlineNmtTier)
@@ -932,16 +1113,18 @@ fun HomeStage() {
         SpaceBubbleStore.updatePermissionAndTracker(
             cameraGranted = perms.cameraGranted,
             spatialDataGranted = perms.spatialDataGranted,
-            trackingSource = if (!state.isEmulator && perms.readbackReady) {
-                TrackingSource.SPATIAL_ML_NPU
-            } else {
-                TrackingSource.EMULATOR_SIM
+            trackingSource = when {
+                state.isEmulator -> TrackingSource.EMULATOR_SIM
+                perms.readbackReady -> TrackingSource.SPATIAL_ML_NPU
+                else -> TrackingSource.HEADSET_WORLD_STANDBY
             },
             liveFaceLocked = false,
             confidence = 0f,
             note = mlNote,
         )
-        faceTracker.start(isEmulator = state.isEmulator)
+        if (state.isEmulator || perms.fullSpatialReady) {
+            faceTracker.start(isEmulator = state.isEmulator)
+        }
         val asrReady = SenseVoiceAsrEngine.ensureInitialized(context)
         SpaceBubbleStore.setAsrStatus(asrReady, SenseVoiceAsrEngine.statusMessage())
         Log.i(
@@ -965,40 +1148,48 @@ fun HomeStage() {
         }
     }
 
-    // Watch CAMERA permission both on initial cold launch (while system permission popup is awaiting user tap)
-    // and on explicit/resume retries, immediately launching SpatialML face tracking the instant CAMERA is granted.
+    // Watch CAMERA + SPATIAL_DATA permissions on cold launch and retries:
+    // wait briefly for SPATIAL_DATA while the multi-permission OS popup sequence is open so we never race ahead,
+    // and automatically restart SpatialML if SPATIAL_DATA is granted slightly after CAMERA.
     LaunchedEffect(state.isEmulator, state.permissionRetryNonce) {
         if (state.isEmulator) return@LaunchedEffect
         val immediate = SpatialPermissionHelper.snapshot(context)
-        if (immediate.readbackReady) {
-            if (!faceTracker.isActivelyRunning()) {
-                SpaceBubbleStore.updatePermissionAndTracker(
-                    cameraGranted = immediate.cameraGranted,
-                    spatialDataGranted = immediate.spatialDataGranted,
-                    trackingSource = TrackingSource.SPATIAL_ML_NPU,
-                    liveFaceLocked = faceTracker.trackState.value.hasFaceLock,
-                    confidence = faceTracker.trackState.value.confidence,
-                    note = "相机权限已就绪，正在启动 SpatialML NPU 人头追踪…",
-                )
-                faceTracker.start(isEmulator = false)
-            }
+        if (immediate.fullSpatialReady) {
+            SpaceBubbleStore.updatePermissionAndTracker(
+                cameraGranted = immediate.cameraGranted,
+                spatialDataGranted = immediate.spatialDataGranted,
+                trackingSource = TrackingSource.SPATIAL_ML_NPU,
+                liveFaceLocked = faceTracker.trackState.value.hasFaceLock,
+                confidence = faceTracker.trackState.value.confidence,
+                note = "相机与空间定位权限已就绪，正在启动 SpatialML 人头追踪…",
+            )
+            faceTracker.start(isEmulator = false)
             return@LaunchedEffect
         }
-        // Poll up to 60s while user is responding to the startup/settings system permission dialog
+        var cameraReadyTicks = 0
+        var startedWithCameraOnly = false
         repeat(120) {
             delay(500L)
             val perms = SpatialPermissionHelper.snapshot(context)
-            if (perms.readbackReady) {
+            if (perms.fullSpatialReady) {
                 SpaceBubbleStore.updatePermissionAndTracker(
                     cameraGranted = perms.cameraGranted,
                     spatialDataGranted = perms.spatialDataGranted,
                     trackingSource = TrackingSource.SPATIAL_ML_NPU,
                     liveFaceLocked = faceTracker.trackState.value.hasFaceLock,
                     confidence = faceTracker.trackState.value.confidence,
-                    note = "相机权限已授予，正在启动 SpatialML NPU 人头追踪…",
+                    note = "相机与空间定位权限已授予，正在启动 SpatialML 人头追踪…",
                 )
                 faceTracker.start(isEmulator = false)
                 return@LaunchedEffect
+            }
+            if (perms.readbackReady) {
+                cameraReadyTicks++
+                // Give user up to 3.5s to tap "Allow" on the second SPATIAL_DATA dialog before starting CAMERA-only
+                if (!startedWithCameraOnly && cameraReadyTicks >= 7) {
+                    startedWithCameraOnly = true
+                    faceTracker.start(isEmulator = false)
+                }
             }
         }
     }
@@ -1010,10 +1201,15 @@ fun HomeStage() {
             val usingRealNpu = frame.phase == SpatialMlTrackerPhase.TRACKING_FACE_LOCKED ||
                 frame.phase == SpatialMlTrackerPhase.RUNNING_SEARCHING ||
                 frame.phase == SpatialMlTrackerPhase.CONNECTING_SERVICE
+            val resolvedSource = when {
+                state.isEmulator -> TrackingSource.EMULATOR_SIM
+                usingRealNpu -> TrackingSource.SPATIAL_ML_NPU
+                else -> TrackingSource.HEADSET_WORLD_STANDBY
+            }
             SpaceBubbleStore.updatePermissionAndTracker(
                 cameraGranted = perms.cameraGranted,
                 spatialDataGranted = perms.spatialDataGranted,
-                trackingSource = if (usingRealNpu) TrackingSource.SPATIAL_ML_NPU else TrackingSource.EMULATOR_SIM,
+                trackingSource = resolvedSource,
                 liveFaceLocked = frame.hasFaceLock,
                 confidence = frame.confidence,
                 note = frame.statusMessage,
@@ -1126,14 +1322,17 @@ fun HomeStage() {
         }
     }
 
-    // Drive VSync-locked 3D speaker tracking (real-device SpatialML Readback camera anchor when locked,
-    // steady forward HUD when real headset awaits face lock, or silky-smooth 3D trajectory on Emulator);
-    // throttle Compose telemetry updates to 2Hz.
+    // Drive VSync-locked 3D speaker tracking:
+    // - Physical PICO headset: capture-time HMD pose -> Stage world-space 3D registration so turning your head
+    //   never drags the bubble like a visor, and losing face lock keeps the bubble parked at the speaker's world position.
+    // - PICO Emulator: silky-smooth 3D trajectory with external demo avatars.
     LaunchedEffect(Unit) {
         var ringYaw = 0f
         var telemetryAccumSec = 0f
         var lastFrameNanos = 0L
-        var wasRealFaceLocked = false
+        var dockInitializedToHmd = false
+        var lastDockResetNonce = 0
+        var dockWorldPos = Vector3(0f, 1.04f, -1.28f)
         while (true) {
             val dtSec = withFrameNanos { nowNanos ->
                 val prev = lastFrameNanos
@@ -1148,112 +1347,94 @@ fun HomeStage() {
 
             val snapshot = SpaceBubbleStore.state.value
             owner.bubblePanelEntity?.enabled = snapshot.shouldShowFloatingBubble
-            val liveFace = faceTracker.trackState.value
-            val liveCamPos = if (liveFace.hasFaceLock) liveFace.cameraSpacePosition else null
 
-            if (liveCamPos != null && owner.cameraBubbleAnchor != null) {
-                // Real-device SpatialML NPU face lock: hide simulated bust and anchor bubble directly beside real person
+            if (!snapshot.isEmulator) {
                 owner.speakerRoot?.enabled = false
-                if (!wasRealFaceLocked) {
-                    realFaceSmoother.reset(liveCamPos)
-                    wasRealFaceLocked = true
+                // Sample live HMD 6DoF pose into SpatialView world coordinates on @MainThread
+                val root = owner.sceneRoot
+                val hmdProvider = hmdTrackingProvider
+                if (root != null && hmdProvider != null) {
+                    try {
+                        val hmdPose = hmdProvider.latestData.hmdPose
+                        val localPos = root.convertPositionFrom(hmdPose.position, null)
+                        val localRot = root.convertRotationFrom(hmdPose.rotation, null)
+                        hmdPoseHistory.record(SystemClock.elapsedRealtime(), localPos, localRot)
+                    } catch (_: Exception) {
+                    }
                 }
-                val (smoothCam, rawDeltaMm, smoothDeltaMm) = realFaceSmoother.filter(
-                    raw = liveCamPos,
-                    enabled = snapshot.smoothingEnabled,
+
+                val liveFace = faceTracker.trackState.value
+                val liveCamPos = if (liveFace.hasFaceLock) liveFace.cameraSpacePosition else null
+                val currentHmd = hmdPoseHistory.latest()
+                val captureHmd = if (liveCamPos != null) {
+                    hmdPoseHistory.atCapture(liveFace.captureElapsedMs) ?: currentHmd
+                } else {
+                    currentHmd
+                }
+
+                // Ergonomically place bottom ControlDock below actual sitting/standing eye height & gaze yaw
+                if (currentHmd != null && owner.dockPanelEntity != null) {
+                    val viewer = currentHmd.position
+                    val fwd = rotateVectorByQuat(currentHmd.rotation, Vector3(0f, 0f, -1f))
+                    val fLen = sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
+                    val hx = if (fLen > 1e-3f) fwd.x / fLen else 0f
+                    val hz = if (fLen > 1e-3f) fwd.z / fLen else -1f
+                    val toDockX = dockWorldPos.x - viewer.x
+                    val toDockZ = dockWorldPos.z - viewer.z
+                    val dockDist = sqrt(toDockX * toDockX + toDockZ * toDockZ)
+                    val cosAngle = if (dockDist > 1e-3f) (toDockX * hx + toDockZ * hz) / dockDist else 1f
+                    val explicitReset = snapshot.worldAnchorResetNonce != lastDockResetNonce
+                    if (!dockInitializedToHmd || explicitReset || dockDist > 2.25f || cosAngle < 0.15f) {
+                        dockInitializedToHmd = true
+                        lastDockResetNonce = snapshot.worldAnchorResetNonce
+                        dockWorldPos = Vector3(
+                            viewer.x + hx * 1.24f,
+                            (viewer.y - 0.42f).coerceAtLeast(0.58f),
+                            viewer.z + hz * 1.24f,
+                        )
+                        val yawToViewer = Math.toDegrees(
+                            atan2((viewer.x - dockWorldPos.x).toDouble(), (viewer.z - dockWorldPos.z).toDouble())
+                        ).toFloat()
+                        owner.dockPanelEntity?.components?.get(TransformComponent::class.java)?.apply {
+                            setPosition(dockWorldPos)
+                            setEulerAngles(EulerAngles(-14f, yawToViewer, 0f))
+                        }
+                    }
+                }
+
+                val (placement, jitterMetrics) = worldFaceAnchor.stepWorldPlacement(
+                    frameSequence = liveFace.sequence,
+                    camFacePos = liveCamPos,
+                    captureHmdPose = captureHmd,
+                    currentHmdPose = currentHmd,
+                    depthPreset = snapshot.depthPreset,
+                    smoothingEnabled = snapshot.smoothingEnabled,
                     dtSec = dtSec,
                 )
-                val anchor = owner.cameraBubbleAnchor
-                val bubble = owner.bubblePanelEntity
-                if (anchor != null && bubble != null) {
-                    if (!owner.bubbleAttachedToCamera) {
-                        bubble.components[TransformComponent::class.java]?.apply {
-                            setPosition(Vector3(0f, 0f, 0f))
-                            setEulerAngles(EulerAngles(0f, 0f, 0f))
-                        }
-                        anchor.addChild(bubble)
-                        owner.bubbleAttachedToCamera = true
-                    }
-                    val targetOffset = Vector3(
-                        smoothCam.x + 0.30f,
-                        smoothCam.y + 0.08f,
-                        smoothCam.z + 0.05f,
-                    )
-                    val yawToWearer = Math.toDegrees(
-                        atan2(-targetOffset.x.toDouble(), -targetOffset.z.toDouble())
-                    ).toFloat() * 0.65f
-                    anchor.components[AnchorComponent::class.java]?.apply {
-                        positionOffset = targetOffset
-                        rotationOffset = EulerAngles(0f, yawToWearer, 0f).toQuat()
-                    }
+
+                owner.bubblePanelEntity?.components?.get(TransformComponent::class.java)?.apply {
+                    setPosition(placement.bubblePosition)
+                    setEulerAngles(EulerAngles(0f, placement.yawDegrees, 0f))
                 }
+
                 if (shouldPublishTelemetry) {
+                    val (rawWorldPos, rawMm, smoothMm) = jitterMetrics
                     SpaceBubbleStore.updatePose(
                         SpeakerSpatialPose(
-                            rawPosition = liveCamPos,
-                            smoothedPosition = smoothCam,
-                            avatarPosition = smoothCam,
+                            rawPosition = rawWorldPos,
+                            smoothedPosition = placement.faceWorldPosition,
+                            avatarPosition = placement.faceWorldPosition,
                             headOffsetY = 0f,
-                            bubbleOffsetX = 0.30f,
-                            bubbleOffsetY = 0.08f,
-                            rawJitterMm = rawDeltaMm,
-                            smoothedJitterMm = smoothDeltaMm,
-                        )
-                    )
-                }
-            } else if (!snapshot.isEmulator) {
-                // Physical PICO headset without an active face lock (e.g. searching for face or voice-only mode):
-                // keep bubble steady and comfortable in front of the user — NEVER wander along fake emulator motion!
-                wasRealFaceLocked = false
-                owner.speakerRoot?.enabled = false
-                val steadyCamOffset = Vector3(0.0f, -0.04f, snapshot.depthPreset.zMeters)
-                val anchor = owner.cameraBubbleAnchor
-                val bubble = owner.bubblePanelEntity
-                if (anchor != null && bubble != null) {
-                    if (!owner.bubbleAttachedToCamera) {
-                        bubble.components[TransformComponent::class.java]?.apply {
-                            setPosition(Vector3(0f, 0f, 0f))
-                            setEulerAngles(EulerAngles(0f, 0f, 0f))
-                        }
-                        anchor.addChild(bubble)
-                        owner.bubbleAttachedToCamera = true
-                    }
-                    anchor.components[AnchorComponent::class.java]?.apply {
-                        positionOffset = steadyCamOffset
-                        rotationOffset = Quat.identity()
-                    }
-                } else if (bubble != null) {
-                    bubble.components[TransformComponent::class.java]?.apply {
-                        setPosition(Vector3(0.0f, 1.48f, snapshot.depthPreset.zMeters))
-                        setEulerAngles(EulerAngles(0f, 0f, 0f))
-                    }
-                }
-                if (shouldPublishTelemetry) {
-                    SpaceBubbleStore.updatePose(
-                        SpeakerSpatialPose(
-                            rawPosition = steadyCamOffset,
-                            smoothedPosition = steadyCamOffset,
-                            avatarPosition = steadyCamOffset,
-                            headOffsetY = 0f,
-                            bubbleOffsetX = 0f,
-                            bubbleOffsetY = 0f,
-                            rawJitterMm = 0f,
-                            smoothedJitterMm = 0f,
+                            bubbleOffsetX = StageWorldFaceAnchor.REAL_HEAD_CLEARANCE_OFFSET_M,
+                            bubbleOffsetY = 0.06f,
+                            rawJitterMm = rawMm,
+                            smoothedJitterMm = smoothMm,
                         )
                     )
                 }
             } else {
                 // Emulator demo tracking with external realistic avatars & anti-jitter simulation
-                wasRealFaceLocked = false
                 owner.speakerRoot?.enabled = true
-                if (owner.bubbleAttachedToCamera) {
-                    val root = owner.sceneRoot
-                    val bubble = owner.bubblePanelEntity
-                    if (root != null && bubble != null) {
-                        root.addChild(bubble)
-                    }
-                    owner.bubbleAttachedToCamera = false
-                }
 
                 val pose = motionSimulator.step(
                     dtSec = dtSec,
@@ -1301,20 +1482,6 @@ fun HomeStage() {
             val root = Entity().apply { setName("spacebubble_scene_root") }
             owner.sceneRoot = root
             content.addEntity(root)
-
-            // Official Full Space camera-target anchor for real-device SpatialML Readback Mode
-            if (!state.isEmulator) {
-                val cameraAnchor = AnchorEntity(AnchorTarget.createCameraTarget()).apply {
-                    setName("spatialml_camera_face_anchor")
-                    components[AnchorComponent::class.java]?.apply {
-                        trackingMode = AnchorComponent.TrackingMode.CONTINUOUS
-                        positionOffset = Vector3(0.30f, 0.08f, -1.5f)
-                        rotationOffset = Quat.identity()
-                    }
-                }
-                owner.cameraBubbleAnchor = cameraAnchor
-                content.addEntity(cameraAnchor)
-            }
 
             val speakerRoot = Entity().apply {
                 setName("speaker_avatar_root")
@@ -1421,31 +1588,23 @@ fun HomeStage() {
                 speakerRoot.enabled = false
             }
 
-            // Attach floating speech bubble directly to camera anchor on physical headsets (official retained hierarchy)
-            // or to Stage content beside simulated speaker on Emulator
+            // Attach floating speech bubble directly into Stage world space (never visor-glued to camera!)
             val bubbleEntity = attachments.entity(id = BUBBLE_PANEL_ID)
             owner.bubblePanelEntity = bubbleEntity
             Log.i(TAG, "bubbleEntity resolved=${bubbleEntity != null}")
             bubbleEntity?.apply {
                 enabled = state.shouldShowFloatingBubble
-                val camAnchor = owner.cameraBubbleAnchor
-                if (camAnchor != null) {
-                    components[TransformComponent::class.java]?.apply {
-                        setPosition(Vector3(0f, 0f, 0f))
-                        setEulerAngles(EulerAngles(0f, 0f, 0f))
-                    }
-                    camAnchor.addChild(this)
-                    owner.bubbleAttachedToCamera = true
-                } else {
-                    components[TransformComponent::class.java]?.setPosition(
-                        Vector3(
-                            state.pose.smoothedPosition.x + state.pose.bubbleOffsetX,
-                            state.pose.smoothedPosition.y + state.pose.bubbleOffsetY,
-                            state.pose.smoothedPosition.z + 0.14f,
-                        )
+                val initPos = if (state.isEmulator) {
+                    Vector3(
+                        state.pose.smoothedPosition.x + state.pose.bubbleOffsetX,
+                        state.pose.smoothedPosition.y + state.pose.bubbleOffsetY,
+                        state.pose.smoothedPosition.z + 0.14f,
                     )
-                    content.addEntity(this)
+                } else {
+                    Vector3(0.0f, 1.48f, state.depthPreset.zMeters)
                 }
+                components[TransformComponent::class.java]?.setPosition(initPos)
+                content.addEntity(this)
             }
 
             // Position sleek floating Android XR Orbiter capsule comfortably below eye line
@@ -1470,9 +1629,12 @@ fun HomeStage() {
             AttachmentPanel(id = BUBBLE_PANEL_ID) {
                 SpeakerBubblePanel(
                     message = state.activeBubble,
+                    liveNextOriginal = state.liveNextOriginal,
                     foreignLanguage = state.apiSettings.foreignLanguage,
                     translationDirection = state.apiSettings.translationDirection,
                     activeEngine = state.engine,
+                    liveFaceLocked = state.liveFaceLocked,
+                    isEmulator = state.isEmulator,
                     onDismiss = { SpaceBubbleStore.dismissBubble() },
                 )
             }
@@ -1480,7 +1642,11 @@ fun HomeStage() {
             AttachmentPanel(id = CONTROL_DOCK_ID) {
                 ControlDockPanel(
                     state = state,
-                    onSelectEngine = { SpaceBubbleStore.selectEngine(it) },
+                    onSelectEngine = {
+                        DoubaoSeedRealtimeClient.clearUnreachableCooldown()
+                        SpaceBubbleStore.selectEngine(it)
+                        ApiConfigStore.saveSelectedEngine(context, it)
+                    },
                     onCycleLanguage = {
                         val next = state.apiSettings.foreignLanguage.next()
                         SpaceBubbleStore.selectForeignLanguage(next)

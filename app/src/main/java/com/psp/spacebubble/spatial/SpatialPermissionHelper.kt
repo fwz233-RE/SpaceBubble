@@ -15,14 +15,21 @@ data class SpatialPermissionSnapshot(
     val audioGranted: Boolean = false,
 ) {
     /**
-     * SpatialML `face-mediapipe-pipeline` Readback Mode consumes rectified VST stereo camera tensors
-     * and only requires `android.permission.CAMERA` (must NOT block on Spatial Mesh `SPATIAL_DATA`).
+     * True as soon as CAMERA is granted (minimum requirement for VST camera-derived readback).
      */
     val readbackReady: Boolean
         get() = cameraGranted
 
+    /**
+     * True when both CAMERA and PICO SPATIAL_DATA are granted so stereo 3D camera-space readback
+     * never races ahead while the second OS permission popup is still open.
+     */
+    val fullSpatialReady: Boolean
+        get() = cameraGranted && spatialDataGranted
+
     fun summaryLabel(): String = when {
-        cameraGranted -> "相机视觉已授权"
+        cameraGranted && spatialDataGranted -> "相机 + 空间定位已授权"
+        cameraGranted && !spatialDataGranted -> "已授相机（待授 SPATIAL_DATA）"
         else -> "未授 CAMERA 相机权限"
     }
 }
@@ -66,12 +73,13 @@ object SpatialPermissionHelper {
                 PackageManager.PERMISSION_GRANTED
             ) {
                 add(Manifest.permission.CAMERA)
-                if (isPermissionDefinedOnDevice(activity, PERMISSION_SPATIAL_DATA) &&
-                    ContextCompat.checkSelfPermission(activity, PERMISSION_SPATIAL_DATA) !=
-                    PackageManager.PERMISSION_GRANTED
-                ) {
-                    add(PERMISSION_SPATIAL_DATA)
-                }
+            }
+            // Check SPATIAL_DATA independently so upgraded installs that already had CAMERA still prompt it
+            if (isPermissionDefinedOnDevice(activity, PERMISSION_SPATIAL_DATA) &&
+                ContextCompat.checkSelfPermission(activity, PERMISSION_SPATIAL_DATA) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                add(PERMISSION_SPATIAL_DATA)
             }
             if (includeAudio &&
                 ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) !=

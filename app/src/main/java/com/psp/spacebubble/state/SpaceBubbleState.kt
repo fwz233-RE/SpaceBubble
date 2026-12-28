@@ -13,6 +13,7 @@ import kotlin.math.sqrt
 
 enum class TrackingSource(val label: String) {
     EMULATOR_SIM("模拟器 3D 仿真"),
+    HEADSET_WORLD_STANDBY("真机世界空间锚点"),
     SPATIAL_ML_NPU("真机 SpatialML NPU"),
 }
 
@@ -71,15 +72,15 @@ enum class TranslationDirection(
     ZH_TO_FOREIGN("zh_to_foreign", "中文 → 外语");
 
     fun dockLabel(lang: ForeignLanguage): String = when (this) {
-        AUTO -> "自动 中↔${lang.shortZh}"
-        FOREIGN_TO_ZH -> "仅 ${lang.shortZh}→中"
-        ZH_TO_FOREIGN -> "仅 中→${lang.shortZh}"
+        AUTO -> "双向 中↔${lang.shortZh}"
+        FOREIGN_TO_ZH -> "只译 ${lang.shortZh}→中"
+        ZH_TO_FOREIGN -> "只译 中→${lang.shortZh}"
     }
 
     fun chipLabel(lang: ForeignLanguage): String = when (this) {
-        AUTO -> "自动 (中↔${lang.shortZh})"
-        FOREIGN_TO_ZH -> "${lang.shortZh} → 中文"
-        ZH_TO_FOREIGN -> "中文 → ${lang.shortZh}"
+        AUTO -> "双向互译 (中↔${lang.shortZh})"
+        FOREIGN_TO_ZH -> "只译对方 (${lang.shortZh}→中)"
+        ZH_TO_FOREIGN -> "只译本方 (中→${lang.shortZh})"
     }
 
     fun next(): TranslationDirection {
@@ -89,7 +90,7 @@ enum class TranslationDirection(
 
     companion object {
         fun fromKey(key: String?): TranslationDirection =
-            entries.firstOrNull { it.storageKey.equals(key?.trim(), ignoreCase = true) } ?: AUTO
+            entries.firstOrNull { it.storageKey.equals(key?.trim(), ignoreCase = true) } ?: FOREIGN_TO_ZH
     }
 }
 
@@ -161,13 +162,62 @@ fun detectUtteranceLangCode(
     }
 }
 
-private const val CHINESE_GRAMMAR_MARKERS =
-    "的了是在我有你他她它这那不吗呢吧啊就都和与要把被让给对说看听想能会好很真太请您谢咱啥咋们个没也还"
+private const val CHINESE_GRAMMAR_AND_SIMPLIFIED_MARKERS =
+    "的了是在我有你他她它这那不吗呢吧啊就都和与要把被让给对说看听想能会好很真太请您谢咱啥咋们个没也还听见现发开关闭动语译试测网络连麦头显镜设记点选切刚已从向着过哦嗯哈谁哪怎什为因所虽但而且或并更最别甭明白收到稍等继续可以已经还是"
+
+private val PLACEHOLDER_TRANSLATION_PREFIXES = listOf(
+    "边说边识中",
+    "翻译中",
+    "实时同传中",
+    "同声传译中",
+    "等待 DeepSeek 译文",
+    "正在收音识别",
+    "云端流式识别中",
+    "正在连接",
+    "正在建立",
+)
+
+fun isPlaceholderTranslationText(text: String): Boolean {
+    val clean = text.trim()
+    if (clean.isEmpty()) return true
+    return PLACEHOLDER_TRANSLATION_PREFIXES.any { clean.startsWith(it) }
+}
+
+fun isSkippedOwnVoiceToken(text: String): Boolean {
+    val clean = text.trim()
+    if (clean.isEmpty()) return false
+    if ("[".startsWith(clean) || "[SKIP]".startsWith(clean, ignoreCase = true)) {
+        return clean.startsWith("[", ignoreCase = true)
+    }
+    return clean.equals("[SKIP]", ignoreCase = true) ||
+        (clean.startsWith("[SKIP]", ignoreCase = true) && clean.length <= 12)
+}
 
 /**
- * When the user explicitly locks single-direction translation (e.g. "仅 英→中" so the headset only
+ * Prevents 1-2 letter early BPE/phoneme hallucinations (e.g. "He", "Oh", "Th" during the first
+ * 150ms of a breath or Chinese syllable) from flashing a provisional live caption prematurely.
+ */
+fun hasEnoughSpeechForLivePreview(text: String): Boolean {
+    val clean = text.trim()
+    if (clean.isEmpty()) return false
+    var cjkOrKana = 0
+    var latin = 0
+    for (ch in clean) {
+        val code = ch.code
+        when {
+            code in 0x3040..0x30FF || code in 0x31F0..0x31FF ||
+                code in 0xAC00..0xD7AF || code in 0x4E00..0x9FFF -> cjkOrKana++
+            ch in 'a'..'z' || ch in 'A'..'Z' || code in 0x00C0..0x024F -> latin++
+        }
+    }
+    return cjkOrKana >= 1 || latin >= 3
+}
+
+/**
+ * When the user locks single-direction translation (default "只译 英→中" so the headset only
  * translates the person across from them and ignores the wearer's own loud near-field Chinese speech),
- * returns true if [text] is clearly in the target/own language and should be filtered out.
+ * returns true if [text] is in the wearer's own/target language (including code-switched Chinese
+ * mixed with English words like "测一下 DeepSeek" or "OK 好的") and must be filtered out.
  */
 fun shouldFilterOwnVoiceForLockedDirection(
     text: String,
@@ -194,17 +244,70 @@ fun shouldFilterOwnVoiceForLockedDirection(
 
     return when (direction) {
         TranslationDirection.FOREIGN_TO_ZH -> {
-            // Locked to Foreign -> Chinese: filter out wearer's own Chinese speech
+            // Locked to Foreign -> Chinese: filter out wearer's own Chinese speech (including Chinese mixed with English terms)
             if (foreignLang == ForeignLanguage.JAPANESE) {
-                kana == 0 && hangul == 0 && latin == 0 && hanzi >= 2 &&
-                    clean.any { it in CHINESE_GRAMMAR_MARKERS }
+                kana == 0 && hangul == 0 && hanzi >= 1 &&
+                    (latin >= 1 || hanzi >= 4 || clean.any { it in CHINESE_GRAMMAR_AND_SIMPLIFIED_MARKERS })
             } else {
-                hanzi >= 1 && kana == 0 && hangul == 0 && (latin == 0 || hanzi > latin)
+                // Non-Japanese foreign languages (EN/KO/FR/DE/ES) never contain Chinese Hanzi in genuine foreign speech
+                hanzi >= 1 && kana == 0 && hangul == 0
             }
         }
         TranslationDirection.ZH_TO_FOREIGN -> {
             // Locked to Chinese -> Foreign: filter out pure foreign-language speech
-            hanzi == 0 && (latin >= 3 || kana >= 2 || hangul >= 2)
+            hanzi == 0 && (latin >= 2 || kana >= 1 || hangul >= 1)
+        }
+        TranslationDirection.AUTO -> false
+    }
+}
+
+/**
+ * Guards against end-to-end speech models (e.g. Doubao Seed-Realtime) occasionally ignoring `[SKIP]`
+ * when the wearer speaks their own language and instead translating the wearer's speech into the
+ * opposite (wrong) target language before `input_audio_transcription` arrives.
+ */
+fun isWrongTargetLanguageOutput(
+    translatedText: String,
+    foreignLang: ForeignLanguage,
+    direction: TranslationDirection,
+    isFinal: Boolean,
+): Boolean {
+    if (direction == TranslationDirection.AUTO) return false
+    val clean = translatedText.trim()
+    if (clean.isEmpty() || isPlaceholderTranslationText(clean) || isSkippedOwnVoiceToken(clean)) {
+        return false
+    }
+    var kana = 0
+    var hangul = 0
+    var hanzi = 0
+    var latin = 0
+    for (ch in clean) {
+        val code = ch.code
+        when {
+            code in 0x3040..0x30FF || code in 0x31F0..0x31FF -> kana++
+            code in 0xAC00..0xD7AF || code in 0x1100..0x11FF || code in 0x3130..0x318F -> hangul++
+            code in 0x4E00..0x9FFF -> hanzi++
+            ch in 'a'..'z' || ch in 'A'..'Z' || code in 0x00C0..0x024F -> latin++
+        }
+    }
+    return when (direction) {
+        TranslationDirection.FOREIGN_TO_ZH -> {
+            // Target output MUST be Simplified Chinese. Pure foreign script with zero Hanzi means the model
+            // translated the wearer's Chinese speech into foreign text instead of emitting [SKIP].
+            val minLatin = if (isFinal) 4 else 8
+            hanzi == 0 && (latin >= minLatin || kana >= 2 || hangul >= 2)
+        }
+        TranslationDirection.ZH_TO_FOREIGN -> {
+            if (foreignLang == ForeignLanguage.JAPANESE) {
+                // Pure Simplified Chinese sentence with zero Kana and explicit Chinese grammar markers
+                val minHanzi = if (isFinal) 3 else 5
+                kana == 0 && latin == 0 && hanzi >= minHanzi &&
+                    clean.count { it in CHINESE_GRAMMAR_AND_SIMPLIFIED_MARKERS } >= 2
+            } else {
+                // Target output MUST be EN/KO/FR/DE/ES, never pure Chinese Hanzi
+                val minHanzi = if (isFinal) 2 else 4
+                hanzi >= minHanzi && latin == 0 && hangul == 0 && kana == 0
+            }
         }
         TranslationDirection.AUTO -> false
     }
@@ -263,6 +366,9 @@ data class BubbleMessage(
     val isStreaming: Boolean = false,
     val roleLabel: String = speaker.displayName,
     val directionLabel: String = speaker.directionTag,
+    val hasRealTranslation: Boolean = !isPlaceholderTranslationText(translatedText),
+    val firstRealTranslationAtMs: Long = 0L,
+    val completedAtMs: Long = 0L,
 )
 
 data class SpeakerSpatialPose(
@@ -293,12 +399,12 @@ data class ApiSettings(
     val doubaoModel: String = "1.3.0.0",
     val offlineNmtTier: OfflineNmtTier = OfflineNmtTier.FAST_0_5B,
     val foreignLanguage: ForeignLanguage = ForeignLanguage.ENGLISH,
-    val translationDirection: TranslationDirection = TranslationDirection.AUTO,
+    val translationDirection: TranslationDirection = TranslationDirection.FOREIGN_TO_ZH,
 )
 
 data class SpaceBubbleUiState(
     val isEmulator: Boolean = detectEmulator(),
-    val trackingSource: TrackingSource = if (detectEmulator()) TrackingSource.EMULATOR_SIM else TrackingSource.SPATIAL_ML_NPU,
+    val trackingSource: TrackingSource = if (detectEmulator()) TrackingSource.EMULATOR_SIM else TrackingSource.HEADSET_WORLD_STANDBY,
     val spatialMlPipelineReady: Boolean = false,
     val spatialMlStatusNote: String = "等待检测管线包",
     val cameraPermissionGranted: Boolean = false,
@@ -306,6 +412,7 @@ data class SpaceBubbleUiState(
     val liveFaceLocked: Boolean = false,
     val liveFaceConfidence: Float = 0f,
     val permissionRetryNonce: Int = 0,
+    val worldAnchorResetNonce: Int = 0,
     val asrModelReady: Boolean = false,
     val asrStatusNote: String = "Zipformer 流式模型检测中",
     val offlineNmtInstalledTiers: Set<OfflineNmtTier> = emptySet(),
@@ -322,9 +429,10 @@ data class SpaceBubbleUiState(
     val isBubbleDismissed: Boolean = false,
     val pose: SpeakerSpatialPose = SpeakerSpatialPose(),
     val activeBubble: BubbleMessage? = null,
+    val liveNextOriginal: String = "",
     val history: List<BubbleMessage> = emptyList(),
     val apiSettings: ApiSettings = ApiSettings(),
-    val statusBanner: String = "点击底部「实时同传」开始收音 · 支持多语种与正反向切换",
+    val statusBanner: String = "默认只译对方外语→中文（自动忽略本方说话）· 点击底部「实时同传」开麦",
 ) {
     /**
      * Never display a permanent uncloseable Welcome bubble on launch.
@@ -335,10 +443,24 @@ data class SpaceBubbleUiState(
 }
 
 object SpaceBubbleStore {
+    const val MIN_READABLE_HOLD_MS = 1_450L
+
+    internal var clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+
     private val _state = MutableStateFlow(SpaceBubbleUiState())
     val state: StateFlow<SpaceBubbleUiState> = _state.asStateFlow()
 
     private var nextMsgId = 1L
+
+    fun requestWorldAnchorReset() {
+        _state.update {
+            it.copy(
+                worldAnchorResetNonce = it.worldAnchorResetNonce + 1,
+                isBubbleDismissed = false,
+                statusBanner = "已将空间字幕锚点重置到当前正前方世界坐标",
+            )
+        }
+    }
 
     fun setSpatialMlStatus(ready: Boolean, note: String) {
         _state.update { it.copy(spatialMlPipelineReady = ready, spatialMlStatusNote = note) }
@@ -539,12 +661,29 @@ object SpaceBubbleStore {
     }
 
     fun setListeningMic(listening: Boolean, banner: String? = null) {
-        _state.update {
-            it.copy(
-                isListeningMic = listening,
-                isBubbleDismissed = if (listening) false else it.isBubbleDismissed,
-                statusBanner = banner ?: it.statusBanner,
-            )
+        _state.update { current ->
+            if (listening) {
+                current.copy(
+                    isListeningMic = true,
+                    isBubbleDismissed = false,
+                    statusBanner = banner ?: current.statusBanner,
+                )
+            } else {
+                // Clean up any unfinished ASR-only placeholder ("实时同传中…" / "边说边识中…") so the 3D bubble
+                // never freezes in space on a half-spoken placeholder after the user stops listening.
+                val cleanHistory = current.history.filter { it.hasRealTranslation }
+                val cleanActive = when {
+                    current.activeBubble?.hasRealTranslation == true -> current.activeBubble
+                    else -> cleanHistory.firstOrNull()
+                }
+                current.copy(
+                    isListeningMic = false,
+                    activeBubble = cleanActive,
+                    liveNextOriginal = "",
+                    history = cleanHistory,
+                    statusBanner = banner ?: current.statusBanner,
+                )
+            }
         }
     }
 
@@ -554,6 +693,48 @@ object SpaceBubbleStore {
 
     fun updateApiSettings(transform: (ApiSettings) -> ApiSettings) {
         _state.update { it.copy(apiSettings = transform(it.apiSettings)) }
+    }
+
+    private fun remainingHoldMs(active: BubbleMessage?, nowMs: Long): Long {
+        if (active == null || !active.hasRealTranslation) return 0L
+        val anchorMs = when {
+            active.firstRealTranslationAtMs > 0L -> active.firstRealTranslationAtMs
+            active.completedAtMs > 0L -> active.completedAtMs
+            else -> return 0L
+        }
+        val elapsed = (nowMs - anchorMs).coerceAtLeast(0L)
+        return (MIN_READABLE_HOLD_MS - elapsed).coerceAtLeast(0L)
+    }
+
+    fun remainingHoldMsForPending(): Long {
+        val current = _state.value
+        val curActive = current.activeBubble ?: return 0L
+        val newestReal = current.history.firstOrNull { it.hasRealTranslation } ?: return 0L
+        if (newestReal.id <= curActive.id) return 0L
+        return remainingHoldMs(curActive, clockMs())
+    }
+
+    fun promotePendingBubbleIfReady(): Boolean {
+        var promoted = false
+        _state.update { current ->
+            val curActive = current.activeBubble
+            val newestReal = current.history.firstOrNull { it.hasRealTranslation }
+                ?: return@update current
+            if (curActive != null && newestReal.id <= curActive.id) {
+                return@update current
+            }
+            if (remainingHoldMs(curActive, clockMs()) > 0L) {
+                return@update current
+            }
+            promoted = true
+            val newerPreTranslation = current.history.firstOrNull { it.id > newestReal.id && !it.hasRealTranslation }
+            current.copy(
+                activeSpeaker = newestReal.speaker,
+                activeBubble = newestReal,
+                liveNextOriginal = newerPreTranslation?.originalText.orEmpty(),
+            )
+        }
+        return promoted
     }
 
     fun pushBubble(
@@ -567,11 +748,17 @@ object SpaceBubbleStore {
         directionLabel: String? = null,
         unhideIfDismissed: Boolean = true,
     ): Long {
+        if (isSkippedOwnVoiceToken(translatedText)) {
+            updateStatusBanner("已忽略本方说话声")
+            return -1L
+        }
         val id = nextMsgId++
+        val now = clockMs()
         val snap = _state.value
         val lang = snap.apiSettings.foreignLanguage
         val defaultRole = if (speaker == SpeakerId.ALEX_EN) "${lang.zhName}发言" else "中文发言"
         val defaultDir = if (speaker == SpeakerId.ALEX_EN) "${lang.badgeCode} → 中文" else "中文 → ${lang.badgeCode}"
+        val real = !isPlaceholderTranslationText(translatedText)
         val msg = BubbleMessage(
             id = id,
             speaker = speaker,
@@ -583,15 +770,40 @@ object SpaceBubbleStore {
             isStreaming = isStreaming,
             roleLabel = roleLabel ?: defaultRole,
             directionLabel = directionLabel ?: defaultDir,
+            hasRealTranslation = real,
+            firstRealTranslationAtMs = if (real) now else 0L,
+            completedAtMs = if (real && !isStreaming) now else 0L,
         )
         _state.update { current ->
-            current.copy(
-                activeSpeaker = speaker,
-                activeBubble = msg,
-                isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
-                history = (listOf(msg) + current.history).take(30),
-                statusBanner = "${msg.roleLabel}已翻译 · ${latencyMs}ms ($engineLabel)",
-            )
+            val curActive = current.activeBubble
+            val updatedHistory = (listOf(msg) + current.history).take(30)
+            // Never let an ASR-only / placeholder turn ("边说边识中…") or sub-1.45s burst wipe out a pinned real translation!
+            val keepCurrentPinned = curActive != null &&
+                curActive.hasRealTranslation &&
+                (!real || remainingHoldMs(curActive, now) > 0L)
+
+            if (keepCurrentPinned) {
+                val previewStrip = if (real) {
+                    "${msg.originalText} → ${msg.translatedText}"
+                } else {
+                    msg.originalText
+                }
+                current.copy(
+                    isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
+                    liveNextOriginal = previewStrip,
+                    history = updatedHistory,
+                    statusBanner = if (real) "${msg.roleLabel}已翻译 · ${latencyMs}ms ($engineLabel)" else "正在听译下一句…",
+                )
+            } else {
+                current.copy(
+                    activeSpeaker = speaker,
+                    activeBubble = msg,
+                    liveNextOriginal = "",
+                    isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
+                    history = updatedHistory,
+                    statusBanner = "${msg.roleLabel}已翻译 · ${latencyMs}ms ($engineLabel)",
+                )
+            }
         }
         return id
     }
@@ -608,45 +820,101 @@ object SpaceBubbleStore {
         directionLabel: String? = null,
         unhideIfDismissed: Boolean = false,
     ) {
-        _state.update { current ->
-            val curActive = current.activeBubble
-            val updatedActive = if (curActive != null && curActive.id == id) {
-                curActive.copy(
-                    speaker = speaker ?: curActive.speaker,
-                    originalText = originalText ?: curActive.originalText,
-                    translatedText = translatedText,
-                    latencyMs = latencyMs,
-                    engineLabel = engineLabel,
-                    isStreaming = isStreaming,
-                    roleLabel = roleLabel ?: curActive.roleLabel,
-                    directionLabel = directionLabel ?: curActive.directionLabel,
-                )
-            } else {
-                curActive
+        if (id <= 0L) return
+        if (isSkippedOwnVoiceToken(translatedText)) {
+            if (!isStreaming || translatedText.trim().length >= 5) {
+                discardProvisionalBubble(id, "已自动过滤本方语种声音")
             }
+            return
+        }
+        val now = clockMs()
+        val nowReal = !isPlaceholderTranslationText(translatedText)
+        _state.update { current ->
             val updatedHistory = current.history.map { msg ->
                 if (msg.id == id) {
+                    val hasReal = msg.hasRealTranslation || nowReal
+                    val finalTranslation = if (nowReal) {
+                        translatedText
+                    } else if (msg.hasRealTranslation) {
+                        msg.translatedText
+                    } else {
+                        translatedText
+                    }
                     msg.copy(
                         speaker = speaker ?: msg.speaker,
                         originalText = originalText ?: msg.originalText,
-                        translatedText = translatedText,
+                        translatedText = finalTranslation,
                         latencyMs = latencyMs,
                         engineLabel = engineLabel,
                         isStreaming = isStreaming,
                         roleLabel = roleLabel ?: msg.roleLabel,
                         directionLabel = directionLabel ?: msg.directionLabel,
+                        hasRealTranslation = hasReal,
+                        firstRealTranslationAtMs = when {
+                            msg.firstRealTranslationAtMs > 0L -> msg.firstRealTranslationAtMs
+                            nowReal -> now
+                            else -> 0L
+                        },
+                        completedAtMs = when {
+                            msg.completedAtMs > 0L -> msg.completedAtMs
+                            !isStreaming && hasReal -> now
+                            else -> 0L
+                        },
                     )
                 } else {
                     msg
                 }
             }
-            current.copy(
-                activeSpeaker = speaker ?: current.activeSpeaker,
-                activeBubble = updatedActive,
-                isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
-                history = updatedHistory,
-                statusBanner = if (isStreaming) "流式翻译中… (${latencyMs}ms)" else "翻译完成 · ${latencyMs}ms ($engineLabel)",
-            )
+
+            val targetMsg = updatedHistory.firstOrNull { it.id == id } ?: return@update current
+            val curActive = current.activeBubble
+
+            when {
+                curActive != null && curActive.id == id -> {
+                    current.copy(
+                        activeSpeaker = targetMsg.speaker,
+                        activeBubble = targetMsg,
+                        isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
+                        history = updatedHistory,
+                        statusBanner = if (isStreaming) "流式翻译中… (${latencyMs}ms)" else "翻译完成 · ${latencyMs}ms ($engineLabel)",
+                    )
+                }
+
+                curActive == null || id > curActive.id -> {
+                    val keepPinned = curActive != null &&
+                        curActive.hasRealTranslation &&
+                        (!targetMsg.hasRealTranslation || remainingHoldMs(curActive, now) > 0L)
+
+                    if (keepPinned) {
+                        val strip = if (targetMsg.hasRealTranslation) {
+                            "${targetMsg.originalText} → ${targetMsg.translatedText}"
+                        } else {
+                            targetMsg.originalText
+                        }
+                        current.copy(
+                            liveNextOriginal = strip,
+                            isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
+                            history = updatedHistory,
+                            statusBanner = if (isStreaming) "正在同传下一句… (${latencyMs}ms)" else "新译文已就绪 · ${latencyMs}ms",
+                        )
+                    } else {
+                        current.copy(
+                            activeSpeaker = targetMsg.speaker,
+                            activeBubble = targetMsg,
+                            liveNextOriginal = "",
+                            isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
+                            history = updatedHistory,
+                            statusBanner = if (isStreaming) "流式翻译中… (${latencyMs}ms)" else "翻译完成 · ${latencyMs}ms ($engineLabel)",
+                        )
+                    }
+                }
+
+                else -> {
+                    current.copy(
+                        history = updatedHistory,
+                    )
+                }
+            }
         }
     }
 
@@ -657,25 +925,36 @@ object SpaceBubbleStore {
     fun discardProvisionalBubble(id: Long, banner: String) {
         _state.update { current ->
             val remaining = current.history.filterNot { it.id == id }
-            val nextActive = if (current.activeBubble?.id == id) {
-                remaining.firstOrNull()
+            val wasActive = current.activeBubble?.id == id
+            val nextActive = if (wasActive) {
+                remaining.firstOrNull { it.hasRealTranslation } ?: remaining.firstOrNull()
             } else {
                 current.activeBubble
             }
+            val newerPre = remaining.firstOrNull {
+                !it.hasRealTranslation && (nextActive == null || it.id > nextActive.id)
+            }
             current.copy(
                 activeBubble = nextActive,
+                liveNextOriginal = newerPre?.originalText.orEmpty(),
                 history = remaining,
                 statusBanner = banner,
             )
         }
     }
+
+    internal fun resetForTests() {
+        nextMsgId = 1L
+        clockMs = { System.nanoTime() / 1_000_000L }
+        _state.value = SpaceBubbleUiState()
+    }
 }
 
 fun detectEmulator(): Boolean {
-    val fp = Build.FINGERPRINT.lowercase(Locale.US)
-    val model = Build.MODEL.lowercase(Locale.US)
-    val product = Build.PRODUCT.lowercase(Locale.US)
-    val hardware = Build.HARDWARE.lowercase(Locale.US)
+    val fp = Build.FINGERPRINT.orEmpty().lowercase(Locale.US)
+    val model = Build.MODEL.orEmpty().lowercase(Locale.US)
+    val product = Build.PRODUCT.orEmpty().lowercase(Locale.US)
+    val hardware = Build.HARDWARE.orEmpty().lowercase(Locale.US)
     return fp.contains("generic") ||
         fp.contains("emulator") ||
         model.contains("emulator") ||

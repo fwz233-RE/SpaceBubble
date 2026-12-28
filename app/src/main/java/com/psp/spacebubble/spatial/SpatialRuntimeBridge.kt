@@ -1,16 +1,306 @@
 package com.psp.spacebubble.spatial
 
 import android.content.Context
+import com.pico.spatial.core.math.Quat
 import com.pico.spatial.core.math.Vector3
 import com.psp.spacebubble.state.DepthPreset
 import com.psp.spacebubble.state.SpeakerId
 import com.psp.spacebubble.state.SpeakerSpatialPose
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
+
+/**
+ * Rotates a 3D vector [v] by quaternion [q] in right-handed coordinates using Hamilton product
+ * v' = v + 2*w*(u x v) + 2*(u x (u x v)), normalizing [q] safely if needed.
+ */
+fun rotateVectorByQuat(q: Quat, v: Vector3): Vector3 {
+    val normSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if (!normSq.isFinite() || normSq < 1e-8f) return v
+    val invNorm = 1.0f / sqrt(normSq)
+    val ux = q.x * invNorm
+    val uy = q.y * invNorm
+    val uz = q.z * invNorm
+    val w = q.w * invNorm
+
+    // t = 2 * (u x v)
+    val tx = 2.0f * (uy * v.z - uz * v.y)
+    val ty = 2.0f * (uz * v.x - ux * v.z)
+    val tz = 2.0f * (ux * v.y - uy * v.x)
+
+    // v' = v + w * t + (u x t)
+    return Vector3(
+        v.x + w * tx + (uy * tz - uz * ty),
+        v.y + w * ty + (uz * tx - ux * tz),
+        v.z + w * tz + (ux * ty - uy * tx),
+    )
+}
+
+data class TimestampedHmdPose(
+    val elapsedMs: Long,
+    val position: Vector3,
+    val rotation: Quat,
+)
+
+/**
+ * Bounded capture-time HMD pose ring buffer in Stage world space (meters).
+ * Matches asynchronous SpatialML camera detections to the wearer's exact head pose at capture time
+ * so turning one's head never drags an older camera measurement across the room.
+ */
+class HmdPoseHistory(
+    private val maxEntries: Int = 128,
+) {
+    private val buffer = ArrayDeque<TimestampedHmdPose>(maxEntries)
+    private var hasNonOriginSample: Boolean = false
+
+    @Synchronized
+    fun record(elapsedMs: Long, position: Vector3, rotation: Quat) {
+        if (!position.x.isFinite() || !position.y.isFinite() || !position.z.isFinite()) return
+        if (!rotation.x.isFinite() || !rotation.y.isFinite() || !rotation.z.isFinite() || !rotation.w.isFinite()) return
+        val nonZeroPos = abs(position.x) > 1e-4f || abs(position.y) > 1e-4f || abs(position.z) > 1e-4f
+        val nonIdentityRot = abs(rotation.x) > 1e-4f || abs(rotation.y) > 1e-4f || abs(rotation.z) > 1e-4f || abs(rotation.w - 1f) > 1e-4f
+        if (!nonZeroPos && !nonIdentityRot && !hasNonOriginSample) {
+            // Skip uninitialized (0,0,0) frame-0 HMD stub sample until tracking starts streaming real poses
+            return
+        }
+        hasNonOriginSample = true
+        if (buffer.size >= maxEntries) {
+            buffer.removeFirst()
+        }
+        buffer.addLast(TimestampedHmdPose(elapsedMs, position, rotation))
+    }
+
+    @Synchronized
+    fun latest(): TimestampedHmdPose? = buffer.lastOrNull()
+
+    @Synchronized
+    fun atCapture(captureElapsedMs: Long, maxGapMs: Long = 300L): TimestampedHmdPose? {
+        if (buffer.isEmpty()) return null
+        if (captureElapsedMs <= 0L) return buffer.last()
+        val first = buffer.first()
+        val last = buffer.last()
+        if (captureElapsedMs >= last.elapsedMs) {
+            return if (captureElapsedMs - last.elapsedMs <= maxGapMs) last else last
+        }
+        if (captureElapsedMs <= first.elapsedMs) {
+            return first
+        }
+        var prev = first
+        for (sample in buffer) {
+            if (sample.elapsedMs >= captureElapsedMs) {
+                val span = (sample.elapsedMs - prev.elapsedMs).coerceAtLeast(1L)
+                if (span > maxGapMs) return sample
+                val t = ((captureElapsedMs - prev.elapsedMs).toFloat() / span.toFloat()).coerceIn(0f, 1f)
+                val interpPos = Vector3(
+                    prev.position.x + (sample.position.x - prev.position.x) * t,
+                    prev.position.y + (sample.position.y - prev.position.y) * t,
+                    prev.position.z + (sample.position.z - prev.position.z) * t,
+                )
+                val interpRot = nlerpQuat(prev.rotation, sample.rotation, t)
+                return TimestampedHmdPose(captureElapsedMs, interpPos, interpRot)
+            }
+            prev = sample
+        }
+        return last
+    }
+
+    private fun nlerpQuat(a: Quat, b: Quat, t: Float): Quat {
+        val dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+        val sign = if (dot < 0f) -1f else 1f
+        val rx = a.x + (b.x * sign - a.x) * t
+        val ry = a.y + (b.y * sign - a.y) * t
+        val rz = a.z + (b.z * sign - a.z) * t
+        val rw = a.w + (b.w * sign - a.w) * t
+        val len = sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+        return if (len > 1e-6f) Quat(rx / len, ry / len, rz / len, rw / len) else b
+    }
+}
+
+data class BubbleWorldPlacement(
+    val bubblePosition: Vector3,
+    val yawDegrees: Float,
+    val faceWorldPosition: Vector3,
+)
+
+/**
+ * Registers camera-space face 3D coordinates into persistent Stage world space (meters).
+ *
+ * Key spatial properties:
+ * 1. When the wearer turns their head, the bubble stays anchored in the room beside the real speaker
+ *    with ZERO visor-gluing or head-turn swing.
+ * 2. When the speaker walks around, fresh SpatialML detections smoothly glide the world anchor along.
+ * 3. When the speaker turns side-profile or leaves camera FOV momentarily, the bubble remains calmly
+ *    parked at their last known 3D world position instead of snapping back onto the wearer's nose.
+ */
+class StageWorldFaceAnchor {
+    private val worldSmoother = SpatialPoseSmoother(alpha = 0.28f)
+    private var lockedFaceWorldPos: Vector3? = null
+    private var fallbackWorldPos: Vector3? = null
+    private var lastProcessedSequence: Long = -1L
+    private var ignoreSequenceUpTo: Long = -1L
+    private var latestRawFaceWorldPos: Vector3? = null
+    private var lastRawDeltaMm: Float = 0f
+    private var lastSmoothDeltaMm: Float = 0f
+
+    fun hasEverLockedFace(): Boolean = lockedFaceWorldPos != null
+
+    fun resetToFrontOfViewer(
+        viewerPose: TimestampedHmdPose?,
+        depthMeters: Float,
+        currentSequence: Long = -1L,
+    ) {
+        lockedFaceWorldPos = null
+        lastProcessedSequence = -1L
+        if (currentSequence > ignoreSequenceUpTo) {
+            ignoreSequenceUpTo = currentSequence
+        }
+        val dist = abs(depthMeters).coerceIn(1.0f, 3.0f)
+        fallbackWorldPos = if (viewerPose != null) {
+            val fwd = rotateVectorByQuat(viewerPose.rotation, Vector3(0f, 0f, -1f))
+            val horizLen = sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
+            val hx = if (horizLen > 1e-3f) fwd.x / horizLen else 0f
+            val hz = if (horizLen > 1e-3f) fwd.z / horizLen else -1f
+            Vector3(
+                viewerPose.position.x + hx * dist,
+                viewerPose.position.y - 0.04f,
+                viewerPose.position.z + hz * dist,
+            )
+        } else {
+            Vector3(0f, 1.48f, -dist)
+        }
+    }
+
+    fun stepWorldPlacement(
+        frameSequence: Long,
+        camFacePos: Vector3?,
+        captureHmdPose: TimestampedHmdPose?,
+        currentHmdPose: TimestampedHmdPose?,
+        depthPreset: DepthPreset,
+        smoothingEnabled: Boolean,
+        dtSec: Float,
+    ): Pair<BubbleWorldPlacement, Triple<Vector3, Float, Float>> {
+        val viewerPos = currentHmdPose?.position ?: Vector3(0f, 1.56f, 0f)
+
+        if (camFacePos != null && frameSequence > ignoreSequenceUpTo) {
+            val refPose = captureHmdPose ?: currentHmdPose
+            val rawWorld = if (refPose != null) {
+                val offsetWorld = rotateVectorByQuat(refPose.rotation, camFacePos)
+                Vector3(
+                    refPose.position.x + offsetWorld.x,
+                    refPose.position.y + offsetWorld.y,
+                    refPose.position.z + offsetWorld.z,
+                )
+            } else {
+                // If HMD pose hasn't arrived yet, assume eye level 1.56m at Stage origin
+                Vector3(camFacePos.x, 1.56f + camFacePos.y, camFacePos.z)
+            }
+
+            if (frameSequence != lastProcessedSequence || lockedFaceWorldPos == null) {
+                val prevLock = lockedFaceWorldPos
+                val jumpDist = prevLock?.let {
+                    val dx = rawWorld.x - it.x
+                    val dy = rawWorld.y - it.y
+                    val dz = rawWorld.z - it.z
+                    sqrt(dx * dx + dy * dy + dz * dz)
+                } ?: Float.MAX_VALUE
+                if (prevLock == null || jumpDist > 1.85f) {
+                    worldSmoother.reset(rawWorld)
+                }
+                latestRawFaceWorldPos = rawWorld
+                lastProcessedSequence = frameSequence
+            }
+
+            val targetRaw = latestRawFaceWorldPos ?: rawWorld
+            val (smoothedWorld, rawMm, smoothMm) = worldSmoother.filter(
+                raw = targetRaw,
+                enabled = smoothingEnabled,
+                dtSec = dtSec,
+            )
+            lockedFaceWorldPos = smoothedWorld
+            if (rawMm > 0.01f || lastRawDeltaMm == 0f) {
+                lastRawDeltaMm = rawMm
+                lastSmoothDeltaMm = smoothMm
+            }
+            val placement = computeSideBubblePlacement(
+                faceWorld = smoothedWorld,
+                viewerWorld = viewerPos,
+                sideOffsetMeters = REAL_HEAD_CLEARANCE_OFFSET_M,
+            )
+            return placement to Triple(targetRaw, lastRawDeltaMm, lastSmoothDeltaMm)
+        }
+
+        // No live detection right now: keep bubble calmly anchored at the person's last locked 3D spot in the room!
+        val heldFace = lockedFaceWorldPos
+        if (heldFace != null) {
+            val placement = computeSideBubblePlacement(
+                faceWorld = heldFace,
+                viewerWorld = viewerPos,
+                sideOffsetMeters = REAL_HEAD_CLEARANCE_OFFSET_M,
+            )
+            return placement to Triple(heldFace, 0f, 0f)
+        }
+
+        // Before first face lock: park once in world space in front of initial gaze (never glue to nose!)
+        if (fallbackWorldPos == null && currentHmdPose != null) {
+            resetToFrontOfViewer(currentHmdPose, depthPreset.zMeters)
+        }
+        val steadyWorld = fallbackWorldPos ?: Vector3(0f, 1.48f, depthPreset.zMeters)
+        val placement = computeSideBubblePlacement(
+            faceWorld = steadyWorld,
+            viewerWorld = viewerPos,
+            sideOffsetMeters = 0f,
+        )
+        return placement to Triple(steadyWorld, 0f, 0f)
+    }
+
+    companion object {
+        const val REAL_HEAD_CLEARANCE_OFFSET_M = 0.44f
+
+        fun computeSideBubblePlacement(
+            faceWorld: Vector3,
+            viewerWorld: Vector3,
+            sideOffsetMeters: Float,
+        ): BubbleWorldPlacement {
+            val dx = faceWorld.x - viewerWorld.x
+            val dz = faceWorld.z - viewerWorld.z
+            val horizDist = sqrt(dx * dx + dz * dz)
+            // Horizontal unit vector pointing from viewer -> speaker face
+            val fwdX = if (horizDist > 1e-3f) dx / horizDist else 0f
+            val fwdZ = if (horizDist > 1e-3f) dz / horizDist else -1f
+
+            // Viewer-right horizontal unit vector: cross(fwd, UP) = (-fwdZ, 0, fwdX)
+            val rightX = -fwdZ
+            val rightZ = fwdX
+
+            val pullTowardViewer = if (sideOffsetMeters > 0f) 0.06f else 0f
+            val liftY = if (sideOffsetMeters > 0f) 0.06f else 0f
+            val bubblePos = Vector3(
+                faceWorld.x + rightX * sideOffsetMeters - fwdX * pullTowardViewer,
+                faceWorld.y + liftY,
+                faceWorld.z + rightZ * sideOffsetMeters - fwdZ * pullTowardViewer,
+            )
+
+            // Billboard yaw in right-handed Stage (+Z panel front faces viewer)
+            val toViewerX = viewerWorld.x - bubblePos.x
+            val toViewerZ = viewerWorld.z - bubblePos.z
+            val yawDeg = if (abs(toViewerX) > 1e-4f || abs(toViewerZ) > 1e-4f) {
+                Math.toDegrees(atan2(toViewerX.toDouble(), toViewerZ.toDouble())).toFloat()
+            } else {
+                0f
+            }
+            return BubbleWorldPlacement(
+                bubblePosition = bubblePos,
+                yawDegrees = yawDeg,
+                faceWorldPosition = faceWorld,
+            )
+        }
+    }
+}
 
 /**
  * Frame-rate-independent exponential smoothing filter for 3D head XYZ coordinates
