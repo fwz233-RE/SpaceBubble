@@ -76,6 +76,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.atan2
@@ -145,25 +147,39 @@ fun HomeStage() {
         if (!state.isEmulator) HMDTrackingProvider() else null
     }
     val faceTracker = remember(context) { SpatialMlFaceTracker(context.applicationContext) }
+    val trialFetchMutex = remember { Mutex() }
+    var lastTrialFetchAttemptMs by remember { mutableStateOf(0L) }
 
     suspend fun ensureCloudTrialKeysIfMissing(targetEngine: TranslationEngine): ApiSettings {
         val cur = SpaceBubbleStore.state.value.apiSettings
         val needsDoubao = targetEngine == TranslationEngine.DOUBAO_CLOUD ||
             (targetEngine == TranslationEngine.DEEPSEEK_CLOUD &&
                 cur.deepSeekAsrSource == DeepSeekAsrSource.CLOUD_STREAMING)
-        val needsDeepSeek = targetEngine == TranslationEngine.DEEPSEEK_CLOUD
+        val needsDeepSeek = targetEngine == TranslationEngine.DEEPSEEK_CLOUD ||
+            targetEngine == TranslationEngine.DOUBAO_CLOUD // Doubao hot-standby fallback also uses DeepSeek key
         val missingRequired = (needsDoubao && cur.doubaoApiKey.isBlank()) ||
             (needsDeepSeek && cur.deepSeekApiKey.isBlank())
         if (!missingRequired || !ApiConfigStore.isPicoSpatialDevice(context)) {
             return cur
         }
-        SpaceBubbleStore.updateStatusBanner("正在为 PICO 设备自动配置云端测试密钥…")
-        val res = ApiConfigStore.fetchContestTrialConfig(context, cur)
-        return res.getOrNull()?.let { filled ->
-            SpaceBubbleStore.updateApiSettings { filled.settings }
-            SpaceBubbleStore.updateStatusBanner(filled.bannerMessage)
-            filled.settings
-        } ?: cur
+        return trialFetchMutex.withLock {
+            val latest = SpaceBubbleStore.state.value.apiSettings
+            val stillMissing = (needsDoubao && latest.doubaoApiKey.isBlank()) ||
+                (needsDeepSeek && latest.deepSeekApiKey.isBlank())
+            if (!stillMissing) return@withLock latest
+            val now = SystemClock.elapsedRealtime()
+            if (lastTrialFetchAttemptMs > 0L && (now - lastTrialFetchAttemptMs) < 12_000L) {
+                return@withLock latest
+            }
+            lastTrialFetchAttemptMs = now
+            SpaceBubbleStore.updateStatusBanner("正在为 PICO 设备自动配置云端测试密钥…")
+            val res = ApiConfigStore.fetchContestTrialConfig(context, latest)
+            res.getOrNull()?.let { filled ->
+                SpaceBubbleStore.updateApiSettings { filled.settings }
+                SpaceBubbleStore.updateStatusBanner(filled.bannerMessage)
+                filled.settings
+            } ?: latest
+        }
     }
 
     fun handleAsrAndTranslate(asr: AsrResult, existingBubbleId: Long? = null) {
@@ -478,19 +494,23 @@ fun HomeStage() {
 
     val liveTurnToBubbleId = remember { ConcurrentHashMap<Long, Long>() }
     val filteredTurnIds = remember { ConcurrentHashMap.newKeySet<Long>() }
+    val confirmedForeignTurnIds = remember { ConcurrentHashMap.newKeySet<Long>() }
     var activeMicRoute by remember { mutableStateOf(ActiveMicRoute.NONE) }
     var micRouteGeneration by remember { mutableIntStateOf(0) }
     var micPermRetryNonce by remember { mutableIntStateOf(0) }
 
     fun resolveDesiredMicRoute(snap: SpaceBubbleUiState): ActiveMicRoute {
+        val canAutoFetchOnPico = ApiConfigStore.isPicoSpatialDevice(context) &&
+            (lastTrialFetchAttemptMs == 0L || (SystemClock.elapsedRealtime() - lastTrialFetchAttemptMs) >= 12_000L)
+        val doubaoCandidateReady = snap.apiSettings.doubaoApiKey.isNotBlank() || canAutoFetchOnPico
         return when {
             snap.engine == TranslationEngine.DOUBAO_CLOUD &&
-                snap.apiSettings.doubaoApiKey.isNotBlank() &&
-                !DoubaoSeedRealtimeClient.isRecentlyUnreachable(15_000L) ->
+                doubaoCandidateReady &&
+                !DoubaoSeedRealtimeClient.isRecentlyUnreachable(18_000L) ->
                 ActiveMicRoute.DOUBAO_FULL_DUPLEX
             snap.engine == TranslationEngine.DEEPSEEK_CLOUD &&
                 snap.apiSettings.deepSeekAsrSource == DeepSeekAsrSource.CLOUD_STREAMING &&
-                snap.apiSettings.doubaoApiKey.isNotBlank() &&
+                doubaoCandidateReady &&
                 !DoubaoSeedRealtimeClient.isRecentlyUnreachable(20_000L) ->
                 ActiveMicRoute.DEEPSEEK_CLOUD_ASR
             else ->
@@ -498,8 +518,12 @@ fun HomeStage() {
         }
     }
 
-    fun startLocalZipformerMic(bannerMessage: String? = null) {
+    fun startLocalZipformerMic(
+        bannerMessage: String? = null,
+        initialPcmChunks: List<ByteArray> = emptyList(),
+    ) {
         activeMicRoute = ActiveMicRoute.LOCAL_ZIPFORMER
+        DoubaoSeedRealtimeClient.setAutoReconnectEnabled(true)
         DoubaoSeedRealtimeClient.setLiveMicActive(false)
         DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(false)
         DoubaoSeedRealtimeClient.setLiveListener(null)
@@ -509,6 +533,7 @@ fun HomeStage() {
         SenseVoiceAsrEngine.startMicCapture(
             context = context,
             scope = scope,
+            initialPcmChunks = initialPcmChunks,
             onStatus = { status -> SpaceBubbleStore.updateStatusBanner(status) },
             onPartial = { partialText, detectedLang ->
                 val curSnap = SpaceBubbleStore.state.value
@@ -577,7 +602,9 @@ fun HomeStage() {
         activeMicRoute = ActiveMicRoute.NONE
         liveTurnToBubbleId.clear()
         filteredTurnIds.clear()
+        confirmedForeignTurnIds.clear()
         SenseVoiceAsrEngine.stopMicCapture()
+        DoubaoSeedRealtimeClient.setAutoReconnectEnabled(true)
         DoubaoSeedRealtimeClient.setLiveMicActive(false)
         DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(false)
         DoubaoSeedRealtimeClient.setLiveListener(null)
@@ -588,17 +615,20 @@ fun HomeStage() {
         val routeGen = ++micRouteGeneration
         val desired = resolveDesiredMicRoute(snap)
         activeMicRoute = desired
-        // Always stop any previous mic capture synchronously so AudioRecord never overlaps during cloud WS handshake
         SenseVoiceAsrEngine.stopMicCapture()
         DoubaoSeedRealtimeClient.setLiveMicActive(false)
         DoubaoSeedRealtimeClient.setLiveListener(null)
         liveTurnToBubbleId.clear()
         filteredTurnIds.clear()
+        confirmedForeignTurnIds.clear()
 
         when (desired) {
             ActiveMicRoute.DOUBAO_FULL_DUPLEX -> {
-                SpaceBubbleStore.setListeningMic(true, "正在连接豆包全双工长连接…")
+                SpaceBubbleStore.setListeningMic(true, "麦克风已实时收音，正在握手豆包全双工同传…")
+                DoubaoSeedRealtimeClient.clearPendingLiveAudio()
+                DoubaoSeedRealtimeClient.setAutoReconnectEnabled(false)
                 DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(false)
+                DoubaoSeedRealtimeClient.setLiveMicActive(true)
                 DoubaoSeedRealtimeClient.setLiveListener(object : DoubaoLiveStreamListener {
                     override fun onConnectionState(connected: Boolean, detail: String) {
                         if (routeGen != micRouteGeneration) return
@@ -607,14 +637,13 @@ fun HomeStage() {
 
                     override fun onTurnStarted(turnId: Long, itemId: String) {
                         // Never push a blank placeholder bubble on server round start!
-                        // Doubao emits round N+1 transcription.started ~30ms after round N finishes;
-                        // pushing a placeholder here would wipe out the completed translation immediately.
                     }
 
                     override fun onLiveTranscript(turnId: Long, itemId: String, transcript: String, detectedLang: String) {
                         if (routeGen != micRouteGeneration) return
                         val curCfg = SpaceBubbleStore.state.value.apiSettings
                         if (shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection)) {
+                            confirmedForeignTurnIds.remove(turnId)
                             filteredTurnIds.add(turnId)
                             DoubaoSeedRealtimeClient.cancelActiveResponse()
                             val oldBid = liveTurnToBubbleId.remove(turnId)
@@ -630,6 +659,7 @@ fun HomeStage() {
                             return
                         }
                         filteredTurnIds.remove(turnId)
+                        confirmedForeignTurnIds.add(turnId)
                         val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
                         val existingBid = liveTurnToBubbleId[turnId]
                         if (existingBid == null) {
@@ -667,7 +697,13 @@ fun HomeStage() {
                         if (routeGen != micRouteGeneration) return
                         if (turnId in filteredTurnIds || isSkippedOwnVoiceToken(partialText)) return
                         val curCfg = SpaceBubbleStore.state.value.apiSettings
-                        if (isWrongTargetLanguageOutput(partialText, curCfg.foreignLanguage, curCfg.translationDirection, isFinal = false)) {
+                        // Only abort mid-stream for wrong target script if ASR hasn't already confirmed foreign input
+                        // and the foreign output exceeds 18 chars (so proper nouns like "SpaceBubble ..." aren't killed!)
+                        if (
+                            turnId !in confirmedForeignTurnIds &&
+                            partialText.trim().length >= 18 &&
+                            isWrongTargetLanguageOutput(partialText, curCfg.foreignLanguage, curCfg.translationDirection, isFinal = false)
+                        ) {
                             filteredTurnIds.add(turnId)
                             DoubaoSeedRealtimeClient.cancelActiveResponse()
                             val oldBid = liveTurnToBubbleId.remove(turnId)
@@ -723,11 +759,17 @@ fun HomeStage() {
                         warm: Boolean,
                     ) {
                         if (routeGen != micRouteGeneration) return
+                        confirmedForeignTurnIds.remove(turnId)
                         val curCfg = SpaceBubbleStore.state.value.apiSettings
-                        if (turnId in filteredTurnIds ||
-                            isSkippedOwnVoiceToken(translatedText) ||
-                            (transcript.isNotBlank() && shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection)) ||
+                        val ownVoiceByTranscript = transcript.isNotBlank() &&
+                            shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection)
+                        val ownVoiceByOutputOnly = transcript.isBlank() &&
                             isWrongTargetLanguageOutput(translatedText, curCfg.foreignLanguage, curCfg.translationDirection, isFinal = true)
+                        if (
+                            turnId in filteredTurnIds ||
+                            isSkippedOwnVoiceToken(translatedText) ||
+                            ownVoiceByTranscript ||
+                            ownVoiceByOutputOnly
                         ) {
                             filteredTurnIds.remove(turnId)
                             val oldBid = liveTurnToBubbleId.remove(turnId)
@@ -771,43 +813,59 @@ fun HomeStage() {
 
                     override fun onLiveSocketLost(reason: String) {
                         if (routeGen == micRouteGeneration && activeMicRoute == ActiveMicRoute.DOUBAO_FULL_DUPLEX) {
+                            val preAudio = DoubaoSeedRealtimeClient.drainPendingLiveAudio()
                             scope.launch {
-                                startLocalZipformerMic("豆包多次重连未通，已切至本地流式 + DeepSeek 互备")
+                                startLocalZipformerMic(
+                                    bannerMessage = "豆包多次重连未通，已无感切至本地流式 + DeepSeek 互备",
+                                    initialPcmChunks = preAudio,
+                                )
                             }
                         }
                     }
                 })
 
+                // ZERO DEAD-MIC GAP: open AudioRecord immediately at t=0ms so speech spoken during
+                // trial-key fetch or WS handshake is buffered and either flushed to Doubao or replayed into Zipformer!
+                SenseVoiceAsrEngine.startLivePcm100msStream(
+                    scope = scope,
+                    onStatus = { status ->
+                        if (routeGen == micRouteGeneration && DoubaoSeedRealtimeClient.isConnected()) {
+                            SpaceBubbleStore.updateStatusBanner(status)
+                        }
+                    },
+                    onChunk100ms = { pcm -> DoubaoSeedRealtimeClient.sendLiveAudioChunk(pcm) },
+                    onSpeechSegmentEnded = { DoubaoSeedRealtimeClient.notifyLiveSpeechSegmentEnded() },
+                    onIdleKeepalive = { DoubaoSeedRealtimeClient.sendIdleKeepalive() },
+                )
+
                 scope.launch {
                     val freshSettings = ensureCloudTrialKeysIfMissing(TranslationEngine.DOUBAO_CLOUD)
                     if (routeGen != micRouteGeneration || !SpaceBubbleStore.state.value.isListeningMic) return@launch
-                    var (ok, _) = DoubaoSeedRealtimeClient.ensureConnected(freshSettings)
-                    if (!ok && routeGen == micRouteGeneration && activeMicRoute == ActiveMicRoute.DOUBAO_FULL_DUPLEX) {
-                        SpaceBubbleStore.updateStatusBanner("豆包首次握手重试中…")
-                        delay(600L)
-                        if (routeGen == micRouteGeneration && SpaceBubbleStore.state.value.isListeningMic) {
-                            ok = DoubaoSeedRealtimeClient.ensureConnected(freshSettings).first
-                        }
+                    val ok = if (freshSettings.doubaoApiKey.isNotBlank()) {
+                        DoubaoSeedRealtimeClient.ensureConnected(freshSettings, timeoutMs = 2_800L).first
+                    } else {
+                        false
                     }
                     if (routeGen != micRouteGeneration || !SpaceBubbleStore.state.value.isListeningMic) return@launch
                     if (ok && activeMicRoute == ActiveMicRoute.DOUBAO_FULL_DUPLEX) {
-                        DoubaoSeedRealtimeClient.setLiveMicActive(true)
-                        SenseVoiceAsrEngine.startLivePcm100msStream(
-                            scope = scope,
-                            onStatus = { status ->
-                                if (routeGen == micRouteGeneration) SpaceBubbleStore.updateStatusBanner(status)
-                            },
-                            onChunk100ms = { pcm -> DoubaoSeedRealtimeClient.sendLiveAudioChunk(pcm) },
-                        )
+                        DoubaoSeedRealtimeClient.setAutoReconnectEnabled(true)
+                        SpaceBubbleStore.updateStatusBanner("豆包全双工长连接实时同传中（100ms 零等待直推流）…")
                     } else if (!ok && activeMicRoute == ActiveMicRoute.DOUBAO_FULL_DUPLEX) {
-                        startLocalZipformerMic("豆包长连接不可达，已切回内置端侧流式收音")
+                        val preAudio = DoubaoSeedRealtimeClient.drainPendingLiveAudio()
+                        startLocalZipformerMic(
+                            bannerMessage = "豆包长连接暂不可达，已携缓存语音无缝切至端侧流式 + 云端互备",
+                            initialPcmChunks = preAudio,
+                        )
                     }
                 }
             }
 
             ActiveMicRoute.DEEPSEEK_CLOUD_ASR -> {
-                SpaceBubbleStore.setListeningMic(true, "正在连接云端流式 ASR → DeepSeek…")
+                SpaceBubbleStore.setListeningMic(true, "麦克风已实时收音，正在连接云端流式 ASR → DeepSeek…")
+                DoubaoSeedRealtimeClient.clearPendingLiveAudio()
+                DoubaoSeedRealtimeClient.setAutoReconnectEnabled(false)
                 DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(true)
+                DoubaoSeedRealtimeClient.setLiveMicActive(true)
                 DoubaoSeedRealtimeClient.setLiveListener(object : DoubaoLiveStreamListener {
                     override fun onConnectionState(connected: Boolean, detail: String) {
                         if (routeGen != micRouteGeneration) return
@@ -906,37 +964,47 @@ fun HomeStage() {
 
                     override fun onLiveSocketLost(reason: String) {
                         if (routeGen == micRouteGeneration && activeMicRoute == ActiveMicRoute.DEEPSEEK_CLOUD_ASR) {
+                            val preAudio = DoubaoSeedRealtimeClient.drainPendingLiveAudio()
                             scope.launch {
-                                startLocalZipformerMic("云端 ASR 波动，已无感切换至本地极速流式 → DeepSeek")
+                                startLocalZipformerMic(
+                                    bannerMessage = "云端 ASR 波动，已无感切换至本地极速流式 → DeepSeek",
+                                    initialPcmChunks = preAudio,
+                                )
                             }
                         }
                     }
                 })
 
+                SenseVoiceAsrEngine.startLivePcm100msStream(
+                    scope = scope,
+                    onStatus = {
+                        if (routeGen == micRouteGeneration && DoubaoSeedRealtimeClient.isConnected()) {
+                            SpaceBubbleStore.updateStatusBanner("云端流式 ASR → DeepSeek 无思考实时同传中…")
+                        }
+                    },
+                    onChunk100ms = { pcm -> DoubaoSeedRealtimeClient.sendLiveAudioChunk(pcm) },
+                    onSpeechSegmentEnded = { DoubaoSeedRealtimeClient.notifyLiveSpeechSegmentEnded() },
+                    onIdleKeepalive = { DoubaoSeedRealtimeClient.sendIdleKeepalive() },
+                )
+
                 scope.launch {
                     val freshSettings = ensureCloudTrialKeysIfMissing(TranslationEngine.DEEPSEEK_CLOUD)
                     if (routeGen != micRouteGeneration || !SpaceBubbleStore.state.value.isListeningMic) return@launch
-                    var (ok, _) = DoubaoSeedRealtimeClient.ensureConnected(freshSettings)
-                    if (!ok && routeGen == micRouteGeneration && activeMicRoute == ActiveMicRoute.DEEPSEEK_CLOUD_ASR) {
-                        delay(500L)
-                        if (routeGen == micRouteGeneration && SpaceBubbleStore.state.value.isListeningMic) {
-                            ok = DoubaoSeedRealtimeClient.ensureConnected(freshSettings).first
-                        }
+                    val ok = if (freshSettings.doubaoApiKey.isNotBlank()) {
+                        DoubaoSeedRealtimeClient.ensureConnected(freshSettings, timeoutMs = 2_600L).first
+                    } else {
+                        false
                     }
                     if (routeGen != micRouteGeneration || !SpaceBubbleStore.state.value.isListeningMic) return@launch
                     if (ok && activeMicRoute == ActiveMicRoute.DEEPSEEK_CLOUD_ASR) {
-                        DoubaoSeedRealtimeClient.setLiveMicActive(true)
-                        SenseVoiceAsrEngine.startLivePcm100msStream(
-                            scope = scope,
-                            onStatus = {
-                                if (routeGen == micRouteGeneration) {
-                                    SpaceBubbleStore.updateStatusBanner("云端流式 ASR → DeepSeek 无思考实时同传中…")
-                                }
-                            },
-                            onChunk100ms = { pcm -> DoubaoSeedRealtimeClient.sendLiveAudioChunk(pcm) },
-                        )
+                        DoubaoSeedRealtimeClient.setAutoReconnectEnabled(true)
+                        SpaceBubbleStore.updateStatusBanner("云端流式 ASR → DeepSeek 无思考实时同传中…")
                     } else if (!ok && activeMicRoute == ActiveMicRoute.DEEPSEEK_CLOUD_ASR) {
-                        startLocalZipformerMic("云端 ASR 不可用，已自动切回内置 Zipformer Small")
+                        val preAudio = DoubaoSeedRealtimeClient.drainPendingLiveAudio()
+                        startLocalZipformerMic(
+                            bannerMessage = "云端 ASR 不可用，已携缓存语音自动切回内置 Zipformer Small",
+                            initialPcmChunks = preAudio,
+                        )
                     }
                 }
             }
@@ -962,26 +1030,9 @@ fun HomeStage() {
             return
         }
 
-        val initialSnap = SpaceBubbleStore.state.value
-        val needsAutoKey = (initialSnap.engine == TranslationEngine.DOUBAO_CLOUD && initialSnap.apiSettings.doubaoApiKey.isBlank()) ||
-            (initialSnap.engine == TranslationEngine.DEEPSEEK_CLOUD &&
-                (initialSnap.apiSettings.deepSeekApiKey.isBlank() ||
-                    (initialSnap.apiSettings.deepSeekAsrSource == DeepSeekAsrSource.CLOUD_STREAMING &&
-                        initialSnap.apiSettings.doubaoApiKey.isBlank())))
-        if (needsAutoKey && ApiConfigStore.isPicoSpatialDevice(context)) {
-            val waitGen = ++micRouteGeneration
-            SenseVoiceAsrEngine.stopMicCapture()
-            SpaceBubbleStore.setListeningMic(true, "正在自动获取云端测试密钥并建立同传连接…")
-            scope.launch {
-                ensureCloudTrialKeysIfMissing(initialSnap.engine)
-                if (waitGen == micRouteGeneration && SpaceBubbleStore.state.value.isListeningMic) {
-                    launchResolvedMicRoute(SpaceBubbleStore.state.value)
-                }
-            }
-            return
-        }
-
-        launchResolvedMicRoute(initialSnap)
+        // Launch resolved mic route immediately (AudioRecord opens at t=0ms with zero dead-mic gap;
+        // missing cloud trial keys are fetched asynchronously inside the route while audio is already buffered).
+        launchResolvedMicRoute(SpaceBubbleStore.state.value)
     }
 
     fun toggleMicrophone() {
@@ -989,6 +1040,14 @@ fun HomeStage() {
         if (currentlyListening) {
             stopMicSession()
         } else {
+            val curSnap = SpaceBubbleStore.state.value
+            if (!curSnap.isEmulator && !worldFaceAnchor.hasEverLockedFace()) {
+                worldFaceAnchor.resetToFrontOfViewer(
+                    viewerPose = hmdPoseHistory.latest(),
+                    depthMeters = curSnap.depthPreset.zMeters,
+                    currentSequence = faceTracker.trackState.value.sequence,
+                )
+            }
             DoubaoSeedRealtimeClient.clearUnreachableCooldown()
             startMicSessionForCurrentConfig()
         }
@@ -1014,7 +1073,6 @@ fun HomeStage() {
         state.isListeningMic,
         state.engine,
         state.apiSettings.deepSeekAsrSource,
-        state.apiSettings.doubaoApiKey,
         state.apiSettings.foreignLanguage,
         state.apiSettings.translationDirection,
     ) {
@@ -1121,8 +1179,13 @@ fun HomeStage() {
             liveFaceLocked = false,
             confidence = 0f,
             note = mlNote,
+            trackerPhase = when {
+                state.isEmulator -> SpatialMlTrackerPhase.EMULATOR_BYPASS
+                perms.readbackReady -> SpatialMlTrackerPhase.CONNECTING_SERVICE
+                else -> SpatialMlTrackerPhase.AWAITING_PERMISSION
+            },
         )
-        if (state.isEmulator || perms.fullSpatialReady) {
+        if (state.isEmulator || perms.readbackReady) {
             faceTracker.start(isEmulator = state.isEmulator)
         }
         val asrReady = SenseVoiceAsrEngine.ensureInitialized(context)
@@ -1132,6 +1195,20 @@ fun HomeStage() {
             "Init complete: spatialML=$mlReady ($mlNote), perms=${perms.summaryLabel()}, " +
                 "asr=$asrReady (${SenseVoiceAsrEngine.statusMessage()})"
         )
+    }
+
+    // Prompt missing CAMERA + SPATIAL_DATA + RECORD_AUDIO permissions once Full Space Stage is visible
+    // on SpatialStubActivity (avoiding the LaunchActivity trampoline transition race on first install)
+    LaunchedEffect(state.isEmulator) {
+        if (state.isEmulator) return@LaunchedEffect
+        delay(380L)
+        if (SpatialPermissionHelper.missingPermissions(context, includeAudio = true).isNotEmpty()) {
+            val prompted = SpatialPermissionHelper.requestMissingPermissions(context, includeAudio = true)
+            if (!prompted) {
+                delay(850L)
+                SpatialPermissionHelper.requestMissingPermissions(context, includeAudio = true)
+            }
+        }
     }
 
     // Automatically re-check CAMERA permission and wake SpatialML face tracker whenever Activity resumes
@@ -1149,46 +1226,23 @@ fun HomeStage() {
     }
 
     // Watch CAMERA + SPATIAL_DATA permissions on cold launch and retries:
-    // wait briefly for SPATIAL_DATA while the multi-permission OS popup sequence is open so we never race ahead,
-    // and automatically restart SpatialML if SPATIAL_DATA is granted slightly after CAMERA.
+    // start SpatialML immediately as soon as CAMERA is granted, and seamlessly refresh if SPATIAL_DATA follows.
     LaunchedEffect(state.isEmulator, state.permissionRetryNonce) {
         if (state.isEmulator) return@LaunchedEffect
         val immediate = SpatialPermissionHelper.snapshot(context)
-        if (immediate.fullSpatialReady) {
-            SpaceBubbleStore.updatePermissionAndTracker(
-                cameraGranted = immediate.cameraGranted,
-                spatialDataGranted = immediate.spatialDataGranted,
-                trackingSource = TrackingSource.SPATIAL_ML_NPU,
-                liveFaceLocked = faceTracker.trackState.value.hasFaceLock,
-                confidence = faceTracker.trackState.value.confidence,
-                note = "相机与空间定位权限已就绪，正在启动 SpatialML 人头追踪…",
-            )
+        if (immediate.readbackReady) {
             faceTracker.start(isEmulator = false)
-            return@LaunchedEffect
-        }
-        var cameraReadyTicks = 0
-        var startedWithCameraOnly = false
-        repeat(120) {
-            delay(500L)
-            val perms = SpatialPermissionHelper.snapshot(context)
-            if (perms.fullSpatialReady) {
-                SpaceBubbleStore.updatePermissionAndTracker(
-                    cameraGranted = perms.cameraGranted,
-                    spatialDataGranted = perms.spatialDataGranted,
-                    trackingSource = TrackingSource.SPATIAL_ML_NPU,
-                    liveFaceLocked = faceTracker.trackState.value.hasFaceLock,
-                    confidence = faceTracker.trackState.value.confidence,
-                    note = "相机与空间定位权限已授予，正在启动 SpatialML 人头追踪…",
-                )
-                faceTracker.start(isEmulator = false)
+            if (immediate.fullSpatialReady) {
                 return@LaunchedEffect
             }
+        }
+        repeat(150) {
+            delay(400L)
+            val perms = SpatialPermissionHelper.snapshot(context)
             if (perms.readbackReady) {
-                cameraReadyTicks++
-                // Give user up to 3.5s to tap "Allow" on the second SPATIAL_DATA dialog before starting CAMERA-only
-                if (!startedWithCameraOnly && cameraReadyTicks >= 7) {
-                    startedWithCameraOnly = true
-                    faceTracker.start(isEmulator = false)
+                faceTracker.start(isEmulator = false)
+                if (perms.fullSpatialReady) {
+                    return@LaunchedEffect
                 }
             }
         }
@@ -1213,6 +1267,8 @@ fun HomeStage() {
                 liveFaceLocked = frame.hasFaceLock,
                 confidence = frame.confidence,
                 note = frame.statusMessage,
+                trackerPhase = frame.phase,
+                executedFrames = frame.executedFrames,
             )
         }
     }
@@ -1643,7 +1699,6 @@ fun HomeStage() {
                 ControlDockPanel(
                     state = state,
                     onSelectEngine = {
-                        DoubaoSeedRealtimeClient.clearUnreachableCooldown()
                         SpaceBubbleStore.selectEngine(it)
                         ApiConfigStore.saveSelectedEngine(context, it)
                     },
@@ -1664,6 +1719,19 @@ fun HomeStage() {
                         } else {
                             navigator.openWindowContainer(CONSOLE_WINDOW_ID, CONSOLE_WINDOW_TAG)
                         }
+                    },
+                    onRetryTracking = {
+                        val prompted = SpatialPermissionHelper.requestMissingPermissions(context, includeAudio = true)
+                        val snapPerms = SpatialPermissionHelper.snapshot(context)
+                        if (snapPerms.readbackReady) {
+                            faceTracker.start(isEmulator = false, forceRestart = true)
+                            SpaceBubbleStore.updateStatusBanner(faceTracker.trackState.value.statusMessage)
+                        } else {
+                            SpaceBubbleStore.updateStatusBanner(
+                                if (prompted) "请在系统弹窗中允许相机与空间定位权限…" else "尚未授予相机视觉权限，请在系统设置中开启"
+                            )
+                        }
+                        SpaceBubbleStore.requestTrackerRetry()
                     },
                 )
             }

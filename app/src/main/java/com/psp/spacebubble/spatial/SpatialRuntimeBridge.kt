@@ -138,8 +138,9 @@ data class BubbleWorldPlacement(
  *    parked at their last known 3D world position instead of snapping back onto the wearer's nose.
  */
 class StageWorldFaceAnchor {
-    private val worldSmoother = SpatialPoseSmoother(alpha = 0.28f)
+    private val worldSmoother = SpatialPoseSmoother(alpha = 0.20f)
     private var lockedFaceWorldPos: Vector3? = null
+    private var smoothedYawDeg: Float? = null
     private var fallbackWorldPos: Vector3? = null
     private var lastProcessedSequence: Long = -1L
     private var ignoreSequenceUpTo: Long = -1L
@@ -155,6 +156,7 @@ class StageWorldFaceAnchor {
         currentSequence: Long = -1L,
     ) {
         lockedFaceWorldPos = null
+        smoothedYawDeg = null
         lastProcessedSequence = -1L
         if (currentSequence > ignoreSequenceUpTo) {
             ignoreSequenceUpTo = currentSequence
@@ -185,6 +187,7 @@ class StageWorldFaceAnchor {
         dtSec: Float,
     ): Pair<BubbleWorldPlacement, Triple<Vector3, Float, Float>> {
         val viewerPos = currentHmdPose?.position ?: Vector3(0f, 1.56f, 0f)
+        val clampedDt = dtSec.coerceIn(0.002f, 0.08f)
 
         if (camFacePos != null && frameSequence > ignoreSequenceUpTo) {
             val refPose = captureHmdPose ?: currentHmdPose
@@ -196,19 +199,12 @@ class StageWorldFaceAnchor {
                     refPose.position.z + offsetWorld.z,
                 )
             } else {
-                // If HMD pose hasn't arrived yet, assume eye level 1.56m at Stage origin
                 Vector3(camFacePos.x, 1.56f + camFacePos.y, camFacePos.z)
             }
 
             if (frameSequence != lastProcessedSequence || lockedFaceWorldPos == null) {
-                val prevLock = lockedFaceWorldPos
-                val jumpDist = prevLock?.let {
-                    val dx = rawWorld.x - it.x
-                    val dy = rawWorld.y - it.y
-                    val dz = rawWorld.z - it.z
-                    sqrt(dx * dx + dy * dy + dz * dz)
-                } ?: Float.MAX_VALUE
-                if (prevLock == null || jumpDist > 1.85f) {
+                // Only seed smoother on the initial confirmed face lock — NEVER reset/teleport mid-session!
+                if (lockedFaceWorldPos == null) {
                     worldSmoother.reset(rawWorld)
                 }
                 latestRawFaceWorldPos = rawWorld
@@ -216,50 +212,118 @@ class StageWorldFaceAnchor {
             }
 
             val targetRaw = latestRawFaceWorldPos ?: rawWorld
-            val (smoothedWorld, rawMm, smoothMm) = worldSmoother.filter(
+            val (filteredWorld, rawMm, smoothMm) = worldSmoother.filter(
                 raw = targetRaw,
                 enabled = smoothingEnabled,
-                dtSec = dtSec,
+                dtSec = clampedDt,
             )
-            lockedFaceWorldPos = smoothedWorld
+
+            // Apply physical slew-rate velocity limit + stationary micro-jitter deadband so bubble never twitches
+            val prevWorld = lockedFaceWorldPos
+            val nextFaceWorld = if (prevWorld == null || !smoothingEnabled) {
+                filteredWorld
+            } else {
+                val dx = filteredWorld.x - prevWorld.x
+                val dy = filteredWorld.y - prevWorld.y
+                val dz = filteredWorld.z - prevWorld.z
+                val dist = sqrt(dx * dx + dy * dy + dz * dz)
+                val maxStep = (MAX_TRACK_SPEED_MPS * clampedDt).coerceIn(0.004f, 0.10f)
+                when {
+                    dist < STATIONARY_DEADBAND_M -> prevWorld
+                    dist > maxStep -> {
+                        val s = maxStep / dist
+                        Vector3(prevWorld.x + dx * s, prevWorld.y + dy * s, prevWorld.z + dz * s)
+                    }
+                    else -> filteredWorld
+                }
+            }
+
+            lockedFaceWorldPos = nextFaceWorld
             if (rawMm > 0.01f || lastRawDeltaMm == 0f) {
                 lastRawDeltaMm = rawMm
                 lastSmoothDeltaMm = smoothMm
             }
-            val placement = computeSideBubblePlacement(
-                faceWorld = smoothedWorld,
+            val rawPlacement = computeSideBubblePlacement(
+                faceWorld = nextFaceWorld,
                 viewerWorld = viewerPos,
                 sideOffsetMeters = REAL_HEAD_CLEARANCE_OFFSET_M,
             )
-            return placement to Triple(targetRaw, lastRawDeltaMm, lastSmoothDeltaMm)
+            val stablePlacement = smoothBillboardYaw(rawPlacement, clampedDt, smoothingEnabled)
+            return stablePlacement to Triple(targetRaw, lastRawDeltaMm, lastSmoothDeltaMm)
         }
 
         // No live detection right now: keep bubble calmly anchored at the person's last locked 3D spot in the room!
         val heldFace = lockedFaceWorldPos
         if (heldFace != null) {
-            val placement = computeSideBubblePlacement(
+            val rawPlacement = computeSideBubblePlacement(
                 faceWorld = heldFace,
                 viewerWorld = viewerPos,
                 sideOffsetMeters = REAL_HEAD_CLEARANCE_OFFSET_M,
             )
-            return placement to Triple(heldFace, 0f, 0f)
+            val stablePlacement = smoothBillboardYaw(rawPlacement, clampedDt, smoothingEnabled)
+            return stablePlacement to Triple(heldFace, 0f, 0f)
         }
 
-        // Before first face lock: park once in world space in front of initial gaze (never glue to nose!)
-        if (fallbackWorldPos == null && currentHmdPose != null) {
-            resetToFrontOfViewer(currentHmdPose, depthPreset.zMeters)
+        // Before first face lock: park in world space in front of gaze, and lazily re-center if the wearer
+        // turned >75° away (e.g. sat down at another desk before tapping Live Translate) so bubble is never behind back!
+        if (currentHmdPose != null) {
+            val curFallback = fallbackWorldPos
+            if (curFallback == null) {
+                resetToFrontOfViewer(currentHmdPose, depthPreset.zMeters)
+            } else {
+                val fwd = rotateVectorByQuat(currentHmdPose.rotation, Vector3(0f, 0f, -1f))
+                val fLen = sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
+                val hx = if (fLen > 1e-3f) fwd.x / fLen else 0f
+                val hz = if (fLen > 1e-3f) fwd.z / fLen else -1f
+                val toX = curFallback.x - viewerPos.x
+                val toZ = curFallback.z - viewerPos.z
+                val dist = sqrt(toX * toX + toZ * toZ)
+                val cosAngle = if (dist > 1e-3f) (toX * hx + toZ * hz) / dist else 1f
+                if (dist > 2.85f || cosAngle < 0.25f) {
+                    resetToFrontOfViewer(currentHmdPose, depthPreset.zMeters)
+                }
+            }
         }
         val steadyWorld = fallbackWorldPos ?: Vector3(0f, 1.48f, depthPreset.zMeters)
-        val placement = computeSideBubblePlacement(
+        val rawPlacement = computeSideBubblePlacement(
             faceWorld = steadyWorld,
             viewerWorld = viewerPos,
             sideOffsetMeters = 0f,
         )
-        return placement to Triple(steadyWorld, 0f, 0f)
+        val stablePlacement = smoothBillboardYaw(rawPlacement, clampedDt, smoothingEnabled)
+        return stablePlacement to Triple(steadyWorld, 0f, 0f)
+    }
+
+    private fun smoothBillboardYaw(
+        placement: BubbleWorldPlacement,
+        dtSec: Float,
+        smoothingEnabled: Boolean,
+    ): BubbleWorldPlacement {
+        val prevYaw = smoothedYawDeg
+        if (!smoothingEnabled || prevYaw == null) {
+            smoothedYawDeg = placement.yawDegrees
+            return placement
+        }
+        var delta = (placement.yawDegrees - prevYaw) % 360f
+        if (delta > 180f) delta -= 360f
+        if (delta < -180f) delta += 360f
+        if (abs(delta) < YAW_DEADBAND_DEG) {
+            return placement.copy(yawDegrees = prevYaw)
+        }
+        val maxYawStep = (MAX_YAW_SPEED_DEG_PER_SEC * dtSec).coerceIn(0.4f, 12f)
+        val blend = (1f - exp(-dtSec * 8f)).coerceIn(0.05f, 1f)
+        val step = (delta * blend).coerceIn(-maxYawStep, maxYawStep)
+        val nextYaw = prevYaw + step
+        smoothedYawDeg = nextYaw
+        return placement.copy(yawDegrees = nextYaw)
     }
 
     companion object {
         const val REAL_HEAD_CLEARANCE_OFFSET_M = 0.44f
+        private const val STATIONARY_DEADBAND_M = 0.012f // 12mm stationary deadband eliminates micro-breathing shimmer
+        private const val MAX_TRACK_SPEED_MPS = 1.55f // Human walking speed cap eliminates any teleport/convulsion
+        private const val YAW_DEADBAND_DEG = 0.55f
+        private const val MAX_YAW_SPEED_DEG_PER_SEC = 110f
 
         fun computeSideBubblePlacement(
             faceWorld: Vector3,
@@ -439,24 +503,26 @@ class SpeakerMotionSimulator {
  * Real-device SecureMR inference is kept guarded so emulator & non-debug headsets never crash.
  */
 object SpatialMlPipelineGuard {
-    private const val PIPELINE_MANIFEST = "SpatialML/face-mediapipe-pipeline/manifest.json"
-    private const val MODEL_PATH = "SpatialML/face-mediapipe-pipeline/model/face_detector.tflite"
+    private const val PIPELINE_MANIFEST = "SpatialML/face-readback-pipeline/manifest.json"
+    private const val PIPELINE_DISPLAY = "SpatialML/face-readback-pipeline/pipeline/face_display_pipeline.json"
+    private const val MODEL_PATH = "SpatialML/face-readback-pipeline/model/face_detector.tflite"
 
     fun inspectBundledPipeline(context: Context, isEmulator: Boolean): Pair<Boolean, String> {
         return try {
             val hasManifest = context.assets.open(PIPELINE_MANIFEST).use { true }
+            val hasDisplay = context.assets.open(PIPELINE_DISPLAY).use { true }
             val hasModel = context.assets.open(MODEL_PATH).use { true }
-            if (hasManifest && hasModel) {
+            if (hasManifest && hasDisplay && hasModel) {
                 if (isEmulator) {
-                    true to "face-mediapipe-pipeline 已打包就绪（模拟器自动启用 3D 仿真锚点）"
+                    true to "face-readback-pipeline 已打包就绪（模拟器自动启用 3D 仿真锚点）"
                 } else {
-                    true to "face-mediapipe-pipeline 已就绪（真机安全渲染模式）"
+                    true to "face-readback-pipeline 纯回读管线包已就绪"
                 }
             } else {
-                false to "缺少 SpatialML 管线资产，已回退 3D 仿真模式"
+                false to "缺少 SpatialML 管线资产，已回退正前方锚点"
             }
         } catch (e: Exception) {
-            false to "管线检测兜底：${e.javaClass.simpleName}，已启用 3D 仿真模式"
+            false to "管线检测兜底：${e.javaClass.simpleName}，已启用正前方锚点"
         }
     }
 }

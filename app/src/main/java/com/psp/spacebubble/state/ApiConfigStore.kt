@@ -246,8 +246,8 @@ object ApiConfigStore {
 
             conn = (URL(TRIAL_ENDPOINT_URL).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 8000
-                readTimeout = 8000
+                connectTimeout = 3500
+                readTimeout = 3500
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("X-Pico-Attest-Sig", signature)

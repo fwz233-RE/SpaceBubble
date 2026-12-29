@@ -29,6 +29,7 @@ import com.pico.spatial.ui.design.itemContentPadding
 import com.pico.spatial.ui.design.textStyle
 import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import com.pico.spatial.ui.platform.Material
+import com.psp.spacebubble.spatial.SpatialMlTrackerPhase
 import com.psp.spacebubble.state.SpaceBubbleUiState
 import com.psp.spacebubble.state.TranslationDirection
 import com.psp.spacebubble.state.TranslationEngine
@@ -50,6 +51,7 @@ fun ControlDockPanel(
     onCycleDirection: () -> Unit,
     onToggleMic: () -> Unit,
     onToggleConsoleWindow: () -> Unit,
+    onRetryTracking: () -> Unit = {},
 ) {
     val tokens = GoogleSpatialTheme.forSpeaker(state.activeSpeaker)
     val pillShape = RoundedCornerShape(999.dp)
@@ -97,32 +99,57 @@ fun ControlDockPanel(
             }
         }
 
-        // Live 3D head-lock indicator dot on real headsets
+        // Live 3D head-lock & diagnostic indicator pill on real headsets (tap to re-authorize or restart tracker)
         if (!state.isEmulator) {
+            val isErrorPhase = !state.cameraPermissionGranted ||
+                state.trackerPhase == SpatialMlTrackerPhase.PERMISSION_DENIED ||
+                state.trackerPhase == SpatialMlTrackerPhase.UNAVAILABLE_FALLBACK
             val trackLabel = when {
                 state.liveFaceLocked -> "已锁人头"
-                !state.cameraPermissionGranted -> "待授相机"
+                !state.cameraPermissionGranted -> "点此授相机"
+                state.trackerPhase == SpatialMlTrackerPhase.PERMISSION_DENIED -> "权限受限"
+                state.trackerPhase == SpatialMlTrackerPhase.UNAVAILABLE_FALLBACK -> "点此重连追踪"
+                state.trackerPhase == SpatialMlTrackerPhase.CONNECTING_SERVICE ||
+                    state.trackerPhase == SpatialMlTrackerPhase.IDLE -> "连接NPU…"
+                state.spatialMlExecutedFrames <= 0L -> "等待首帧…"
                 else -> "寻人中"
             }
-            Row(
-                modifier = Modifier
-                    .clip(pillShape)
-                    .background(tokens.surfaceContainer)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            val dotColor = when {
+                state.liveFaceLocked -> tokens.liveGreen
+                isErrorPhase -> tokens.recordingContainer
+                else -> tokens.primary
+            }
+            val labelColor = when {
+                state.liveFaceLocked -> tokens.liveGreen
+                isErrorPhase -> tokens.primary
+                else -> tokens.onSurfaceVariant
+            }
+            Button(
+                onClick = onRetryTracking,
+                modifier = Modifier.width(114.dp),
+                size = ButtonDefaults.Small,
+                shape = pillShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = tokens.surfaceContainer,
+                    contentColor = labelColor,
+                ),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(if (state.liveFaceLocked) tokens.liveGreen else tokens.onSurfaceMuted),
-                )
-                Text(
-                    text = trackLabel,
-                    style = PicoTheme.typography.labelSmall.copy(fontSize = 12.sp),
-                    color = if (state.liveFaceLocked) tokens.liveGreen else tokens.onSurfaceVariant,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Text(
+                        text = trackLabel,
+                        style = PicoTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                        color = labelColor,
+                    )
+                }
             }
         }
 

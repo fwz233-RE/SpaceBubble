@@ -23,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -443,6 +444,7 @@ object SenseVoiceAsrEngine {
         onUtterance: suspend (AsrResult) -> Unit,
         onRawPcmUtterance: (suspend (ByteArray) -> Boolean)? = null,
         onPartial: ((partialText: String, detectedLang: String) -> Unit)? = null,
+        initialPcmChunks: List<ByteArray> = emptyList(),
     ) {
         val previousJob = micJob
         micJob = scope.launch(Dispatchers.IO) {
@@ -477,6 +479,7 @@ object SenseVoiceAsrEngine {
                     rec = online,
                     isFarFieldHeadset = !isEmu,
                     micSourceLabel = micSourceLabel,
+                    initialPcmChunks = initialPcmChunks,
                     onStatus = onStatus,
                     onPartial = onPartial,
                     onUtterance = onUtterance,
@@ -493,6 +496,20 @@ object SenseVoiceAsrEngine {
             try {
                 recorder.startRecording()
                 onStatus("麦克风实时收音中（中英文自动识别）…")
+
+                if (initialPcmChunks.isNotEmpty()) {
+                    for (preBytes in initialPcmChunks) {
+                        if (preBytes.size < 2) continue
+                        val bb = ByteBuffer.wrap(preBytes).order(ByteOrder.LITTLE_ENDIAN)
+                        val count = preBytes.size / 2
+                        for (i in 0 until count) {
+                            utteranceBuffer.add(bb.getShort() / 32768f)
+                        }
+                    }
+                    if (utteranceBuffer.isNotEmpty()) {
+                        speechActive = true
+                    }
+                }
 
                 while (isActive) {
                     val read = recorder.read(chunk, 0, chunk.size)
@@ -555,6 +572,7 @@ object SenseVoiceAsrEngine {
         rec: OnlineRecognizer,
         isFarFieldHeadset: Boolean,
         micSourceLabel: String,
+        initialPcmChunks: List<ByteArray>,
         onStatus: (String) -> Unit,
         onPartial: ((partialText: String, detectedLang: String) -> Unit)?,
         onUtterance: suspend (AsrResult) -> Unit,
@@ -571,7 +589,31 @@ object SenseVoiceAsrEngine {
             recorder.startRecording()
             onStatus("Zipformer 端侧流式收音中（$micSourceLabel · 边说边出字）…")
 
-            while (kotlinx.coroutines.currentCoroutineContext().let { micJob?.isActive == true }) {
+            // Replay any pre-buffered speech chunks captured while probing cloud WS so zero first words are lost
+            if (initialPcmChunks.isNotEmpty()) {
+                for (preBytes in initialPcmChunks) {
+                    val sampleCount = preBytes.size / 2
+                    if (sampleCount <= 0) continue
+                    val bb = ByteBuffer.wrap(preBytes).order(ByteOrder.LITTLE_ENDIAN)
+                    val preFloats = FloatArray(sampleCount)
+                    for (i in 0 until sampleCount) {
+                        preFloats[i] = bb.getShort() / 32768f
+                    }
+                    val t0 = SystemClock.elapsedRealtime()
+                    stream.acceptWaveform(preFloats, SAMPLE_RATE)
+                    while (rec.isReady(stream)) {
+                        rec.decode(stream)
+                    }
+                    segmentDecodeMs += (SystemClock.elapsedRealtime() - t0)
+                }
+                val preText = cleanZipformerText(rec.getResult(stream).text)
+                if (preText.isNotEmpty()) {
+                    lastPartial = preText
+                    onPartial?.invoke(preText, normalizeLang("", preText))
+                }
+            }
+
+            while (currentCoroutineContext().isActive) {
                 val read = recorder.read(chunk, 0, chunk.size)
                 if (read <= 0) continue
 
@@ -663,6 +705,8 @@ object SenseVoiceAsrEngine {
         scope: CoroutineScope,
         onStatus: (String) -> Unit,
         onChunk100ms: (ByteArray) -> Unit,
+        onSpeechSegmentEnded: () -> Unit = {},
+        onIdleKeepalive: () -> Unit = {},
     ) {
         val previousJob = micJob
         micJob = scope.launch(Dispatchers.IO) {
@@ -687,15 +731,19 @@ object SenseVoiceAsrEngine {
 
             val chunkShorts = ShortArray(1600) // 100ms @ 16kHz
             val byteBuf = ByteBuffer.allocate(chunkShorts.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-            val preRoll = ArrayDeque<ByteArray>(3) // 300ms speech-onset pre-roll so soft initial consonants are never clipped
+            val preRoll = ArrayDeque<ByteArray>(4) // 400ms speech-onset pre-roll so soft initial consonants are never clipped
             val cleanZero100ms = ByteArray(chunkShorts.size * 2)
-            val onsetRmsThreshold = if (isEmu) 0.0065 else 0.0048
+            val baseOnsetRms = if (isEmu) 0.0065 else 0.0074
+            val baseSustainRms = if (isEmu) 0.0052 else 0.0058
+            var ambientRms = if (isEmu) 0.0025 else 0.0042
             var inSpeechWindow = false
+            var speechActiveChunks = 0
             var quietChunksAfterSpeech = 0
+            var idleChunksSinceKeepalive = 0
 
             try {
                 recorder.startRecording()
-                onStatus("全双工长连接实时同传中（$micSourceLabel · 100ms 直推流）…")
+                onStatus("实时收音已就绪（$micSourceLabel · 100ms 零延迟推流）…")
                 while (isActive) {
                     val read = recorder.read(chunkShorts, 0, chunkShorts.size)
                     if (read <= 0) continue
@@ -709,35 +757,52 @@ object SenseVoiceAsrEngine {
                     }
                     val frameBytes = byteBuf.array().copyOf(read * 2)
 
-                    if (rawRms >= onsetRmsThreshold) {
-                        if (!inSpeechWindow) {
-                            while (preRoll.isNotEmpty()) {
-                                onChunk100ms(preRoll.removeFirst())
-                            }
-                            inSpeechWindow = true
+                    val onsetThreshold = maxOf(baseOnsetRms, ambientRms * 2.15)
+                    val sustainThreshold = maxOf(baseSustainRms, ambientRms * 1.62)
+
+                    if (!inSpeechWindow && rawRms >= onsetThreshold) {
+                        while (preRoll.isNotEmpty()) {
+                            onChunk100ms(preRoll.removeFirst())
                         }
+                        inSpeechWindow = true
+                        speechActiveChunks = 1
+                        quietChunksAfterSpeech = 0
+                        idleChunksSinceKeepalive = 0
+                        onChunk100ms(frameBytes)
+                    } else if (inSpeechWindow && rawRms >= sustainThreshold && speechActiveChunks < 130) {
+                        speechActiveChunks++
                         quietChunksAfterSpeech = 0
                         onChunk100ms(frameBytes)
                     } else if (inSpeechWindow) {
                         quietChunksAfterSpeech++
-                        if (quietChunksAfterSpeech <= 5) {
-                            // First 500ms of quiet inside speech: keep sending REAL audio (not digital zeros!)
-                            // so soft far-field consonants and natural word pauses are never chopped mid-sentence.
+                        if (quietChunksAfterSpeech <= 3 && speechActiveChunks < 130) {
+                            // First 300ms of natural inter-word pause: keep real audio so consonants stay smooth
                             onChunk100ms(frameBytes)
                         } else {
-                            // After 500ms quiet, send 400ms of crisp digital silence so server VAD finalizes the sentence;
-                            // never send fake audio keepalives during idle silence.
+                            // Append 800ms (8 chunks) of crisp digital silence so server audio-clock VAD
+                            // deterministically crosses its ~750ms endpoint window, then arm commit watchdog.
                             val zeroFrame = if (read * 2 == cleanZero100ms.size) cleanZero100ms else ByteArray(read * 2)
                             onChunk100ms(zeroFrame)
-                            if (quietChunksAfterSpeech >= 9) {
+                            if (quietChunksAfterSpeech >= 11 || (speechActiveChunks >= 130 && quietChunksAfterSpeech >= 8)) {
                                 inSpeechWindow = false
+                                speechActiveChunks = 0
                                 quietChunksAfterSpeech = 0
+                                idleChunksSinceKeepalive = 0
                                 preRoll.clear()
+                                onSpeechSegmentEnded()
                             }
                         }
                     } else {
-                        if (preRoll.size >= 3) preRoll.removeFirst()
+                        // Slowly track headset fan / room ambient noise floor only while outside speech
+                        val clampedSample = rawRms.coerceIn(0.0020, 0.0160)
+                        ambientRms = (ambientRms * 0.92 + clampedSample * 0.08).coerceIn(0.0025, 0.0155)
+                        if (preRoll.size >= 4) preRoll.removeFirst()
                         preRoll.addLast(frameBytes)
+                        idleChunksSinceKeepalive++
+                        if (idleChunksSinceKeepalive >= 35) {
+                            idleChunksSinceKeepalive = 0
+                            onIdleKeepalive()
+                        }
                     }
                 }
             } catch (e: Exception) {

@@ -2,6 +2,7 @@ package com.psp.spacebubble.state
 
 import android.os.Build
 import com.pico.spatial.core.math.Vector3
+import com.psp.spacebubble.spatial.SpatialMlTrackerPhase
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -405,6 +406,8 @@ data class ApiSettings(
 data class SpaceBubbleUiState(
     val isEmulator: Boolean = detectEmulator(),
     val trackingSource: TrackingSource = if (detectEmulator()) TrackingSource.EMULATOR_SIM else TrackingSource.HEADSET_WORLD_STANDBY,
+    val trackerPhase: SpatialMlTrackerPhase = SpatialMlTrackerPhase.IDLE,
+    val spatialMlExecutedFrames: Long = 0L,
     val spatialMlPipelineReady: Boolean = false,
     val spatialMlStatusNote: String = "等待检测管线包",
     val cameraPermissionGranted: Boolean = false,
@@ -473,12 +476,16 @@ object SpaceBubbleStore {
         liveFaceLocked: Boolean,
         confidence: Float,
         note: String,
+        trackerPhase: SpatialMlTrackerPhase = _state.value.trackerPhase,
+        executedFrames: Long = _state.value.spatialMlExecutedFrames,
     ) {
         _state.update {
             it.copy(
                 cameraPermissionGranted = cameraGranted,
                 spatialDataPermissionGranted = spatialDataGranted,
                 trackingSource = trackingSource,
+                trackerPhase = trackerPhase,
+                spatialMlExecutedFrames = executedFrames,
                 liveFaceLocked = liveFaceLocked,
                 liveFaceConfidence = confidence,
                 spatialMlStatusNote = note,

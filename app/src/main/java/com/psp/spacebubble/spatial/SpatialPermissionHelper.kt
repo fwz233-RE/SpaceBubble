@@ -2,12 +2,17 @@ package com.psp.spacebubble.spatial
 
 import android.Manifest
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
+import android.os.Bundle
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.psp.spacebubble.state.SpaceBubbleStore
+import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class SpatialPermissionSnapshot(
     val cameraGranted: Boolean = false,
@@ -15,14 +20,13 @@ data class SpatialPermissionSnapshot(
     val audioGranted: Boolean = false,
 ) {
     /**
-     * True as soon as CAMERA is granted (minimum requirement for VST camera-derived readback).
+     * True as soon as CAMERA is granted (minimum requirement for VST camera-derived SpatialML readback).
      */
     val readbackReady: Boolean
         get() = cameraGranted
 
     /**
-     * True when both CAMERA and PICO SPATIAL_DATA are granted so stereo 3D camera-space readback
-     * never races ahead while the second OS permission popup is still open.
+     * True when both CAMERA and PICO SPATIAL_DATA are granted.
      */
     val fullSpatialReady: Boolean
         get() = cameraGranted && spatialDataGranted
@@ -35,14 +39,59 @@ data class SpatialPermissionSnapshot(
 }
 
 /**
- * Runtime permission helper for PICO OS 6 SpatialML Readback Mode
+ * Runtime permission helper for PICO OS 6 Full-Space Stage SpatialML Readback Mode
  * (`android.permission.CAMERA` + `com.picovr.permission.SPATIAL_DATA` + `RECORD_AUDIO`).
+ *
+ * Tracks the live foreground Activity (`SpatialStubActivity` in Full Space Stage as well as
+ * `LaunchActivity`) so runtime permission prompts always attach to the active visible window
+ * rather than failing inside Stage `AttachmentPanel` virtual-display contexts.
  */
 object SpatialPermissionHelper {
     private const val TAG = "SpaceBubblePerm"
     const val PERMISSION_SPATIAL_DATA = "com.picovr.permission.SPATIAL_DATA"
     const val REQ_CODE_SPATIAL_PERMS = 6301
     const val REQ_CODE_AUDIO_PERM = 6302
+
+    private val lifecycleInstalled = AtomicBoolean(false)
+    @Volatile
+    private var activeActivityRef: WeakReference<Activity>? = null
+
+    fun installActivityTracker(application: Application) {
+        if (!lifecycleInstalled.compareAndSet(false, true)) return
+        application.registerActivityLifecycleCallbacks(
+            object : Application.ActivityLifecycleCallbacks {
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        activeActivityRef = WeakReference(activity)
+                    }
+                }
+
+                override fun onActivityStarted(activity: Activity) {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        activeActivityRef = WeakReference(activity)
+                    }
+                }
+
+                override fun onActivityResumed(activity: Activity) {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        activeActivityRef = WeakReference(activity)
+                        // Wake SpatialML tracker whenever returning from OS permission dialog in Full Space
+                        SpaceBubbleStore.requestTrackerRetry()
+                    }
+                }
+
+                override fun onActivityPaused(activity: Activity) = Unit
+                override fun onActivityStopped(activity: Activity) = Unit
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+
+                override fun onActivityDestroyed(activity: Activity) {
+                    if (activeActivityRef?.get() === activity) {
+                        activeActivityRef = null
+                    }
+                }
+            }
+        )
+    }
 
     fun snapshot(context: Context): SpatialPermissionSnapshot {
         val cam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -63,54 +112,63 @@ object SpatialPermissionHelper {
         )
     }
 
-    fun requestMissingPermissions(context: Context, includeAudio: Boolean = true): Boolean {
-        val activity = context.findActivity() ?: run {
-            Log.w(TAG, "No hosting Activity available to prompt runtime permissions")
-            return false
-        }
-        val missing = buildList {
-            if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) !=
+    fun missingPermissions(context: Context, includeAudio: Boolean = true): List<String> {
+        return buildList {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
                 add(Manifest.permission.CAMERA)
             }
-            // Check SPATIAL_DATA independently so upgraded installs that already had CAMERA still prompt it
-            if (isPermissionDefinedOnDevice(activity, PERMISSION_SPATIAL_DATA) &&
-                ContextCompat.checkSelfPermission(activity, PERMISSION_SPATIAL_DATA) !=
+            if (isPermissionDefinedOnDevice(context, PERMISSION_SPATIAL_DATA) &&
+                ContextCompat.checkSelfPermission(context, PERMISSION_SPATIAL_DATA) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
                 add(PERMISSION_SPATIAL_DATA)
             }
             if (includeAudio &&
-                ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) !=
+                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
                 add(Manifest.permission.RECORD_AUDIO)
             }
         }
+    }
+
+    fun requestMissingPermissions(context: Context, includeAudio: Boolean = true): Boolean {
+        val missing = missingPermissions(context, includeAudio = includeAudio)
         if (missing.isEmpty()) return false
-        Log.i(TAG, "Requesting runtime permissions: ${missing.joinToString()}")
+        val activity = resolveActivity(context) ?: run {
+            Log.w(TAG, "No active hosting Activity available yet to prompt: ${missing.joinToString()}")
+            return false
+        }
+        Log.i(TAG, "Requesting runtime permissions on ${activity.javaClass.simpleName}: ${missing.joinToString()}")
         ActivityCompat.requestPermissions(activity, missing.toTypedArray(), REQ_CODE_SPATIAL_PERMS)
         return true
     }
 
     fun requestAudioPermission(context: Context): Boolean {
-        val activity = context.findActivity() ?: run {
-            Log.w(TAG, "No hosting Activity available to prompt RECORD_AUDIO permission")
-            return false
-        }
-        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         ) {
             return false
         }
-        Log.i(TAG, "Requesting runtime permission: RECORD_AUDIO")
+        val activity = resolveActivity(context) ?: run {
+            Log.w(TAG, "No active hosting Activity available to prompt RECORD_AUDIO permission")
+            return false
+        }
+        Log.i(TAG, "Requesting runtime permission RECORD_AUDIO on ${activity.javaClass.simpleName}")
         ActivityCompat.requestPermissions(
             activity,
             arrayOf(Manifest.permission.RECORD_AUDIO),
             REQ_CODE_AUDIO_PERM,
         )
         return true
+    }
+
+    private fun resolveActivity(context: Context): Activity? {
+        val fromCtx = context.findActivity()?.takeIf { !it.isFinishing && !it.isDestroyed }
+        if (fromCtx != null) return fromCtx
+        return activeActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
     }
 
     private fun isPermissionDefinedOnDevice(context: Context, permission: String): Boolean {

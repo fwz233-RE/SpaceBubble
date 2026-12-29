@@ -10,6 +10,7 @@ import com.psp.spacebubble.state.detectUtteranceLangCode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -131,11 +132,41 @@ object DoubaoSeedRealtimeClient {
     private var liveListener: DoubaoLiveStreamListener? = null
 
     private val turnCounter = AtomicLong(0L)
+    internal var clockMs: () -> Long = { SystemClock.elapsedRealtime() }
+
+    private fun safeLogI(msg: String) {
+        try {
+            Log.i(TAG, msg)
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun safeLogW(msg: String) {
+        try {
+            Log.w(TAG, msg)
+        } catch (_: RuntimeException) {
+        }
+    }
     private val itemToTurnId = ConcurrentHashMap<String, Long>()
     private val turnTranscripts = ConcurrentHashMap<Long, String>()
     private val completedTurnIds = ConcurrentHashMap.newKeySet<Long>()
     private val pendingLiveAudioLock = Any()
-    private val pendingLiveAudioQueue = ArrayDeque<ByteArray>(28)
+    private val pendingLiveAudioQueue = ArrayDeque<ByteArray>(64)
+
+    @Volatile
+    private var pendingSpeechEndedWhileDisconnected: Boolean = false
+    @Volatile
+    private var autoReconnectEnabled: Boolean = true
+    @Volatile
+    private var flushingPendingAudio: Boolean = false
+    @Volatile
+    private var lastAudioChunkSentMs: Long = 0L
+    @Volatile
+    private var lastResponseCreatedMs: Long = 0L
+    @Volatile
+    private var lastServerErrorDetail: String = ""
+    private var liveFlushJob: Job? = null
+    private var liveCommitWatchdogJob: Job? = null
 
     private val asrSettleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -169,6 +200,12 @@ object DoubaoSeedRealtimeClient {
         lastConnectFailAtMs = 0L
     }
 
+    fun lastErrorDetail(): String = lastServerErrorDetail
+
+    fun setAutoReconnectEnabled(enabled: Boolean) {
+        autoReconnectEnabled = enabled
+    }
+
     fun setLiveListener(listener: DoubaoLiveStreamListener?) {
         liveListener = listener
     }
@@ -177,7 +214,10 @@ object DoubaoSeedRealtimeClient {
      * Pre-warms or ensures a live persistent Seed-Realtime WebSocket session is ready.
      * Returns Pair(ready, wasAlreadyWarm).
      */
-    suspend fun ensureConnected(settings: ApiSettings): Pair<Boolean, Boolean> = withContext(Dispatchers.IO) {
+    suspend fun ensureConnected(
+        settings: ApiSettings,
+        timeoutMs: Long = 3_200L,
+    ): Pair<Boolean, Boolean> = withContext(Dispatchers.IO) {
         val apiKey = settings.doubaoApiKey.trim()
         if (apiKey.isEmpty()) return@withContext (false to false)
         lastSavedSettings = settings
@@ -185,23 +225,30 @@ object DoubaoSeedRealtimeClient {
         val wireModel = resolveWireModel(settings.doubaoModel)
         val foreignLang = settings.foreignLanguage
         val direction = settings.translationDirection
-        val targetSignature = "$wireModel|${foreignLang.code}|${direction.storageKey}"
+        activeDirection = direction
+        activeForeignLang = foreignLang
+        activeFallbackLang = foreignLang.code
+        val targetSignature = "$wireModel|${foreignLang.code}"
 
         connectMutex.withLock {
+            val idleTooLong = lastActivityMs > 0L && (SystemClock.elapsedRealtime() - lastActivityMs) > 8_500L
             if (
                 webSocket != null &&
                 sessionReady &&
+                !idleTooLong &&
                 activeApiKey == apiKey &&
                 activeEndpoint == endpoint &&
                 activeSessionSignature == targetSignature
             ) {
+                startFlushingPendingLiveAudio(webSocket!!)
                 return@withContext (true to true)
             }
-            closeInternal("reconfiguring_or_reconnecting")
+            closeInternal(if (idleTooLong) "idle_refresh" else "reconfiguring_or_reconnecting")
 
             val t0 = SystemClock.elapsedRealtime()
             val readyDef = CompletableDeferred<Boolean>()
             sessionReadyDeferred = readyDef
+            lastServerErrorDetail = ""
             activeApiKey = apiKey
             activeEndpoint = endpoint
             activeSessionSignature = targetSignature
@@ -215,7 +262,7 @@ object DoubaoSeedRealtimeClient {
                 .addHeader("X-Api-Key", apiKey)
                 .build()
 
-            val sessionInstructions = buildSessionInstructions(foreignLang, direction)
+            val sessionInstructions = buildSessionInstructions(foreignLang)
 
             val ws = client.newWebSocket(req, object : WebSocketListener() {
                 override fun onOpen(ws: WebSocket, response: Response) {
@@ -256,16 +303,17 @@ object DoubaoSeedRealtimeClient {
                 }
 
                 override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                    val code = response?.code?.let { "HTTP $it" } ?: t.javaClass.simpleName
+                    lastServerErrorDetail = "$code: ${t.message.orEmpty()}"
                     if (!readyDef.isCompleted) readyDef.complete(false)
                     // Critical race guard: never let a closing old socket clobber a newly opened active socket!
                     if (webSocket !== ws) return
-                    val code = response?.code?.let { "HTTP $it" } ?: t.javaClass.simpleName
                     Log.e(TAG, "Persistent WS failure ($code): ${t.message}")
                     sessionReady = false
                     webSocket = null
                     completePendingTurn(false)
-                    liveListener?.onConnectionState(false, "豆包连接波动 ($code)，正在自动重连…")
-                    if (liveMicActive) {
+                    liveListener?.onConnectionState(false, "豆包连接波动 ($code)，正在自动切换或重连…")
+                    if (liveMicActive && autoReconnectEnabled) {
                         triggerLiveAutoReconnectIfNeeded()
                     }
                 }
@@ -279,7 +327,7 @@ object DoubaoSeedRealtimeClient {
                     webSocket = null
                     completePendingTurn(false)
                     val recentlySpoke = (SystemClock.elapsedRealtime() - lastActivityMs) <= 6_000L
-                    if (liveMicActive && recentlySpoke) {
+                    if (liveMicActive && autoReconnectEnabled && recentlySpoke) {
                         liveListener?.onConnectionState(false, "豆包长连接重连中…")
                         triggerLiveAutoReconnectIfNeeded()
                     } else if (liveMicActive) {
@@ -292,13 +340,13 @@ object DoubaoSeedRealtimeClient {
             })
             webSocket = ws
 
-            val ok = withTimeoutOrNull(8_000L) { readyDef.await() } ?: false
+            val ok = withTimeoutOrNull(timeoutMs) { readyDef.await() } ?: false
             if (!ok) {
                 lastConnectFailAtMs = SystemClock.elapsedRealtime()
-                closeInternal("connect_timeout")
+                closeInternal("connect_timeout_or_error")
             } else {
                 lastConnectFailAtMs = 0L
-                flushPendingLiveAudio(ws)
+                startFlushingPendingLiveAudio(ws)
             }
             return@withContext (ok to false)
         }
@@ -306,58 +354,133 @@ object DoubaoSeedRealtimeClient {
 
     private fun enqueuePendingLiveAudio(chunk: ByteArray) {
         synchronized(pendingLiveAudioLock) {
-            if (pendingLiveAudioQueue.size >= 25) {
+            if (pendingLiveAudioQueue.size >= 52) {
                 pendingLiveAudioQueue.removeFirst()
             }
             pendingLiveAudioQueue.addLast(chunk)
         }
     }
 
-    private fun clearPendingLiveAudio() {
+    fun clearPendingLiveAudio() {
+        liveFlushJob?.cancel()
+        liveFlushJob = null
+        flushingPendingAudio = false
         synchronized(pendingLiveAudioLock) {
             pendingLiveAudioQueue.clear()
+            pendingSpeechEndedWhileDisconnected = false
         }
     }
 
-    private fun flushPendingLiveAudio(ws: WebSocket) {
-        val buffered = synchronized(pendingLiveAudioLock) {
-            if (pendingLiveAudioQueue.isEmpty()) return
+    /**
+     * Atomically drains any pre-buffered microphone PCM chunks captured during a failed cloud
+     * WebSocket handshake so fallback to local Zipformer loses zero syllables.
+     */
+    fun drainPendingLiveAudio(): List<ByteArray> {
+        liveFlushJob?.cancel()
+        liveFlushJob = null
+        flushingPendingAudio = false
+        return synchronized(pendingLiveAudioLock) {
             val copy = pendingLiveAudioQueue.toList()
             pendingLiveAudioQueue.clear()
+            pendingSpeechEndedWhileDisconnected = false
             copy
         }
-        for (chunk in buffered) {
-            val b64 = Base64.encodeToString(chunk, Base64.NO_WRAP)
-            ws.send(
-                JSONObject().apply {
-                    put("type", "input_audio_buffer.append")
-                    put("audio", b64)
-                }.toString()
-            )
+    }
+
+    private fun startFlushingPendingLiveAudio(ws: WebSocket) {
+        val hasPending = synchronized(pendingLiveAudioLock) {
+            pendingLiveAudioQueue.isNotEmpty() || pendingSpeechEndedWhileDisconnected
         }
-        lastActivityMs = SystemClock.elapsedRealtime()
+        if (!hasPending) return
+        if (liveFlushJob?.isActive == true) return
+        flushingPendingAudio = true
+        liveFlushJob = asrSettleScope.launch {
+            try {
+                while (webSocket === ws && sessionReady) {
+                    val (nextChunk, remaining) = synchronized(pendingLiveAudioLock) {
+                        if (pendingLiveAudioQueue.isEmpty()) {
+                            flushingPendingAudio = false
+                            null to 0
+                        } else {
+                            pendingLiveAudioQueue.removeFirst() to pendingLiveAudioQueue.size
+                        }
+                    }
+                    if (nextChunk == null) break
+                    val now = SystemClock.elapsedRealtime()
+                    lastActivityMs = now
+                    lastAudioChunkSentMs = now
+                    synchronized(stateLock) {
+                        if (activeTurnFirstTextMs < 0L) {
+                            activeTurnAudioEndMs = now
+                        }
+                    }
+                    val b64 = Base64.encodeToString(nextChunk, Base64.NO_WRAP)
+                    val sent = ws.send(
+                        JSONObject().apply {
+                            put("type", "input_audio_buffer.append")
+                            put("audio", b64)
+                        }.toString()
+                    )
+                    if (!sent) break
+                    if (remaining > 1) {
+                        delay(18L)
+                    }
+                }
+                val endedDuringBuffer = synchronized(pendingLiveAudioLock) {
+                    val flag = pendingSpeechEndedWhileDisconnected
+                    pendingSpeechEndedWhileDisconnected = false
+                    flag
+                }
+                if (endedDuringBuffer && webSocket === ws && sessionReady) {
+                    val silence200ms = Base64.encodeToString(ByteArray(6400), Base64.NO_WRAP)
+                    repeat(4) {
+                        ws.send(
+                            JSONObject().apply {
+                                put("type", "input_audio_buffer.append")
+                                put("audio", silence200ms)
+                            }.toString()
+                        )
+                        delay(18L)
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    lastActivityMs = now
+                    lastAudioChunkSentMs = now
+                    scheduleLiveCommitWatchdog(ws)
+                }
+            } finally {
+                flushingPendingAudio = false
+            }
+        }
     }
 
     /**
      * Sends a live 100ms PCM16 16kHz audio chunk immediately over the persistent WebSocket
-     * (used by continuous microphone simultaneous interpretation mode — ZERO local silence wait!).
+     * (or buffers up to 5.2s of pre-roll during initial handshake / reconnect so first words are never lost).
      */
     fun sendLiveAudioChunk(pcm16kBytes: ByteArray): Boolean {
         if (pcm16kBytes.isEmpty()) return false
-        lastActivityMs = SystemClock.elapsedRealtime()
+        val now = clockMs()
+        lastActivityMs = now
         val ws = webSocket
         if (ws == null || !sessionReady) {
-            // Buffer up to 2.5s of speech onset chunks while reconnecting so first syllables are never lost!
             enqueuePendingLiveAudio(pcm16kBytes)
-            triggerLiveAutoReconnectIfNeeded()
+            if (autoReconnectEnabled) {
+                triggerLiveAutoReconnectIfNeeded()
+            }
             return false
         }
-        flushPendingLiveAudio(ws)
+        // Preserve strict FIFO audio ordering while paced pre-buffer catch-up is draining
+        if (flushingPendingAudio || synchronized(pendingLiveAudioLock) { pendingLiveAudioQueue.isNotEmpty() }) {
+            enqueuePendingLiveAudio(pcm16kBytes)
+            startFlushingPendingLiveAudio(ws)
+            return true
+        }
+        lastAudioChunkSentMs = now
         val b64 = Base64.encodeToString(pcm16kBytes, Base64.NO_WRAP)
         synchronized(stateLock) {
             // Track latest audio activity time so TTFT measures post-speech latency accurately
             if (activeTurnFirstTextMs < 0L) {
-                activeTurnAudioEndMs = SystemClock.elapsedRealtime()
+                activeTurnAudioEndMs = now
             }
         }
         val sent = ws.send(
@@ -368,12 +491,73 @@ object DoubaoSeedRealtimeClient {
         )
         if (!sent) {
             enqueuePendingLiveAudio(pcm16kBytes)
-            triggerLiveAutoReconnectIfNeeded()
+            if (autoReconnectEnabled) {
+                triggerLiveAutoReconnectIfNeeded()
+            }
         }
         return sent
     }
 
+    /**
+     * Called right after the live microphone stream finishes appending its post-speech digital
+     * silence tail. Schedules a commit fallback if server-side VAD does not auto-fire within 750ms.
+     */
+    fun notifyLiveSpeechSegmentEnded() {
+        val ws = webSocket
+        if (ws == null || !sessionReady || flushingPendingAudio) {
+            synchronized(pendingLiveAudioLock) {
+                pendingSpeechEndedWhileDisconnected = true
+            }
+            return
+        }
+        scheduleLiveCommitWatchdog(ws)
+    }
+
+    private fun scheduleLiveCommitWatchdog(ws: WebSocket) {
+        liveCommitWatchdogJob?.cancel()
+        val speechEndStamp = lastAudioChunkSentMs
+        liveCommitWatchdogJob = asrSettleScope.launch {
+            delay(750L)
+            if (!liveMicActive || webSocket !== ws || !sessionReady || flushingPendingAudio) return@launch
+            // Only send explicit commit if no new speech arrived AND server hasn't started responding yet
+            if (lastAudioChunkSentMs == speechEndStamp && lastResponseCreatedMs < speechEndStamp) {
+                Log.i(TAG, "Server VAD quiet after silence tail; sending explicit input_audio_buffer.commit")
+                try {
+                    ws.send(JSONObject().put("type", "input_audio_buffer.commit").toString())
+                    lastActivityMs = SystemClock.elapsedRealtime()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    /**
+     * Lightweight 20ms digital-zero heartbeat sent every ~3.5s of room quiet while connected so
+     * Doubao's ~10s server idle timer never drops the warm socket right before the user speaks.
+     */
+    fun sendIdleKeepalive() {
+        val ws = webSocket ?: return
+        if (!sessionReady || flushingPendingAudio) return
+        val idleMs = SystemClock.elapsedRealtime() - lastActivityMs
+        if (idleMs < 3_200L) return
+        val zero20ms = Base64.encodeToString(ByteArray(640), Base64.NO_WRAP)
+        val sent = ws.send(
+            JSONObject().apply {
+                put("type", "input_audio_buffer.append")
+                put("audio", zero20ms)
+            }.toString()
+        )
+        if (sent) {
+            lastActivityMs = SystemClock.elapsedRealtime()
+        }
+    }
+
     fun cancelActiveResponse() {
+        synchronized(stateLock) {
+            if (activeTurnDeferred == null) {
+                activeTurnTextDone.set(true)
+            }
+        }
         val ws = webSocket ?: return
         if (!sessionReady) return
         try {
@@ -384,34 +568,33 @@ object DoubaoSeedRealtimeClient {
 
     private fun triggerLiveAutoReconnectIfNeeded() {
         val cfg = lastSavedSettings ?: return
-        if (!liveMicActive) return
+        if (!liveMicActive || !autoReconnectEnabled) return
         // Never spawn a competing reconnect while ensureConnected is already handshaking
         if (connectMutex.isLocked) return
         if (!liveReconnecting.compareAndSet(false, true)) return
         asrSettleScope.launch {
             try {
                 var reconnected = false
-                val backoffs = longArrayOf(0L, 700L, 1_600L)
+                val backoffs = longArrayOf(0L, 650L)
                 for ((idx, waitMs) in backoffs.withIndex()) {
-                    if (!liveMicActive) return@launch
+                    if (!liveMicActive || !autoReconnectEnabled) return@launch
                     if (waitMs > 0L) delay(waitMs)
                     if (isConnected()) {
                         reconnected = true
                         break
                     }
                     liveListener?.onConnectionState(false, "豆包长连接自动重连中 (${idx + 1}/${backoffs.size})…")
-                    val (ok, _) = ensureConnected(cfg)
+                    val (ok, _) = ensureConnected(cfg, timeoutMs = 2_800L)
                     if (ok) {
                         reconnected = true
                         break
                     }
                 }
-                if (!reconnected && liveMicActive) {
-                    clearPendingLiveAudio()
+                if (!reconnected && liveMicActive && autoReconnectEnabled) {
                     liveListener?.onLiveSocketLost("豆包长连接多次重连未就绪，已切换本地流式互备通道")
                 }
             } finally {
-                delay(600L)
+                delay(500L)
                 liveReconnecting.set(false)
             }
         }
@@ -426,6 +609,8 @@ object DoubaoSeedRealtimeClient {
     fun setLiveMicActive(active: Boolean) {
         liveMicActive = active
         if (!active) {
+            liveCommitWatchdogJob?.cancel()
+            liveCommitWatchdogJob = null
             clearPendingLiveAudio()
         }
     }
@@ -827,27 +1012,71 @@ object DoubaoSeedRealtimeClient {
         closeInternal("client_disconnect")
     }
 
-    private fun handleServerMessage(ws: WebSocket, raw: String, connectStartMs: Long) {
+    private fun handleServerMessage(ws: WebSocket?, raw: String, connectStartMs: Long) {
         try {
             val obj = JSONObject(raw)
             val type = obj.optString("type", "")
-            when (type) {
-                "response.output_audio.delta" -> return
+            val itemId = obj.optString("item_id", "").ifEmpty { obj.optString("id", "") }
+            val qid = obj.optString("question_id", "")
+            val delta = obj.optString("delta", "")
+            val text = obj.optString("text", "")
+            val transcript = obj.optString("transcript", "")
+            val errObj = obj.optJSONObject("error")
+            val errCode = errObj?.optString("code", "").orEmpty()
+            val errMsg = errObj?.optString("message", "")
+                ?.ifEmpty { obj.optString("message", raw.take(160)) }
+                ?: obj.optString("message", if (type == "error") raw.take(160) else "")
+            handleParsedEvent(
+                ws = ws,
+                type = type,
+                itemId = itemId,
+                questionId = qid,
+                delta = delta,
+                text = text,
+                transcript = transcript,
+                errorCode = errCode,
+                errorMsg = errMsg,
+                connectStartMs = connectStartMs,
+            )
+        } catch (e: Exception) {
+            safeLogW("Error handling persistent WS frame: ${e.message}")
+        }
+    }
 
-                "session.created" -> {
-                    val readyMs = SystemClock.elapsedRealtime() - connectStartMs
+    internal fun handleParsedEvent(
+        ws: WebSocket?,
+        type: String,
+        itemId: String = "",
+        questionId: String = "",
+        delta: String = "",
+        text: String = "",
+        transcript: String = "",
+        errorCode: String = "",
+        errorMsg: String = "",
+        connectStartMs: Long = clockMs(),
+    ) {
+        try {
+            when (type) {
+                "response.output_audio.delta", "response.audio.delta" -> return
+
+                "session.created", "session.updated" -> {
+                    val now = clockMs()
+                    val readyMs = (now - connectStartMs).coerceAtLeast(1L)
                     sessionReady = true
                     lastConnectFailAtMs = 0L
-                    lastActivityMs = SystemClock.elapsedRealtime()
-                    Log.i(TAG, "Persistent Seed-Realtime session.created in ${readyMs}ms")
+                    lastActivityMs = now
+                    safeLogI("Persistent Seed-Realtime $type in ${readyMs}ms")
                     sessionReadyDeferred?.let { if (!it.isCompleted) it.complete(true) }
                     liveListener?.onConnectionState(true, "豆包全双工长连接就绪 (${readyMs}ms)")
                 }
 
                 "conversation.item.input_audio_transcription.started" -> {
-                    val itemId = obj.optString("item_id", "").ifEmpty { obj.optString("id", "") }
                     val tid = synchronized(stateLock) {
-                        if (activeTurnId == 0L || activeTurnTextDone.get()) {
+                        val isLiveMode = (activeTurnDeferred == null)
+                        val isNewItem = itemId.isEmpty() || !itemToTurnId.containsKey(itemId)
+                        // In live mic mode, EVERY new server transcription item MUST allocate a fresh turnId
+                        // even if the previous turn was response.canceled (where output_text.done never fired).
+                        if (activeTurnId == 0L || activeTurnTextDone.get() || (isLiveMode && isNewItem)) {
                             val next = turnCounter.incrementAndGet()
                             activeTurnId = next
                             activeResponseText.setLength(0)
@@ -855,7 +1084,7 @@ object DoubaoSeedRealtimeClient {
                             activeTurnFirstTextMs = -1L
                             activeTurnTextDone.set(false)
                             activeTurnWasWarm = true
-                            activeTurnAudioEndMs = SystemClock.elapsedRealtime()
+                            activeTurnAudioEndMs = clockMs()
                         }
                         if (itemId.isNotEmpty()) {
                             if (itemToTurnId.size > 64) itemToTurnId.clear()
@@ -872,25 +1101,42 @@ object DoubaoSeedRealtimeClient {
                 }
 
                 "conversation.item.input_audio_transcription.delta" -> {
-                    val itemId = obj.optString("item_id", "").ifEmpty { obj.optString("id", "") }
-                    val chunk = obj.optString("delta", "")
-                        .ifEmpty { obj.optString("transcript", "") }
-                        .ifEmpty { obj.optString("text", "") }
-                        .trim()
+                    val chunk = delta.ifEmpty { transcript }.ifEmpty { text }.trim()
                     if (chunk.isEmpty()) return
 
                     val (tid, callback, fallbackLang) = synchronized(stateLock) {
+                        val isLiveMode = (activeTurnDeferred == null)
                         val mappedTid = if (itemId.isNotEmpty()) {
                             itemToTurnId.computeIfAbsent(itemId) {
-                                if (activeTurnId == 0L) turnCounter.incrementAndGet().also { activeTurnId = it } else activeTurnId
+                                if (activeTurnId == 0L || (isLiveMode && activeTurnTextDone.get())) {
+                                    turnCounter.incrementAndGet().also { next ->
+                                        activeTurnId = next
+                                        activeResponseText.setLength(0)
+                                        activeTurnDoneText = ""
+                                        activeTurnFirstTextMs = -1L
+                                        activeTurnTextDone.set(false)
+                                    }
+                                } else {
+                                    activeTurnId
+                                }
                             }
                         } else {
-                            if (activeTurnId == 0L) turnCounter.incrementAndGet().also { activeTurnId = it } else activeTurnId
+                            if (activeTurnId == 0L || (isLiveMode && activeTurnTextDone.get())) {
+                                turnCounter.incrementAndGet().also { next ->
+                                    activeTurnId = next
+                                    activeResponseText.setLength(0)
+                                    activeTurnDoneText = ""
+                                    activeTurnFirstTextMs = -1L
+                                    activeTurnTextDone.set(false)
+                                }
+                            } else {
+                                activeTurnId
+                            }
                         }
                         // Always accept latest cumulative ASR revision (including shorter ITN refinements like "2026")
                         turnTranscripts[mappedTid] = chunk
                         if (mappedTid == activeTurnId) {
-                            activeTurnLastDeltaMs = SystemClock.elapsedRealtime()
+                            activeTurnLastDeltaMs = clockMs()
                         }
                         val cb = if (mappedTid == activeTurnId) activeOnTranscript else null
                         Triple(mappedTid, cb, activeFallbackLang)
@@ -902,8 +1148,7 @@ object DoubaoSeedRealtimeClient {
                 }
 
                 "conversation.item.input_audio_transcription.completed" -> {
-                    val itemId = obj.optString("item_id", "").ifEmpty { obj.optString("id", "") }
-                    val finalTr = obj.optString("transcript", "").ifEmpty { obj.optString("text", "") }.trim()
+                    val finalTr = transcript.ifEmpty { text }.trim()
                     val (tid, callback, fallbackLang) = synchronized(stateLock) {
                         val mappedTid = if (itemId.isNotEmpty()) itemToTurnId[itemId] ?: activeTurnId else activeTurnId
                         if (finalTr.isNotEmpty()) {
@@ -911,7 +1156,7 @@ object DoubaoSeedRealtimeClient {
                         }
                         completedTurnIds.add(mappedTid)
                         if (mappedTid == activeTurnId) {
-                            activeTurnLastDeltaMs = SystemClock.elapsedRealtime()
+                            activeTurnLastDeltaMs = clockMs()
                             if (activeTurnAsrOnly) {
                                 activeTurnAsrCompletedDeferred?.let { if (!it.isCompleted) it.complete(true) }
                                 activeTurnVadEndedDeferred?.let { if (!it.isCompleted) it.complete(true) }
@@ -929,25 +1174,31 @@ object DoubaoSeedRealtimeClient {
                 }
 
                 "response.created" -> {
+                    val now = clockMs()
+                    lastResponseCreatedMs = now
                     var asrOnlyTurnId = 0L
                     var shouldDispatchLiveAsr = false
                     var fallbackLangSnap = "en"
-                    var audioEndSnap = SystemClock.elapsedRealtime()
+                    var audioEndSnap = now
                     var warmSnap = true
                     synchronized(stateLock) {
+                        if (activeTurnDeferred == null && (activeTurnId == 0L || activeTurnTextDone.get())) {
+                            activeTurnId = turnCounter.incrementAndGet()
+                            activeTurnWasWarm = true
+                        }
                         activeResponseText.setLength(0)
                         activeTurnDoneText = ""
                         activeTurnFirstTextMs = -1L
                         activeTurnTextDone.set(false)
                         if (activeTurnAsrOnly) {
                             activeTurnVadEndedDeferred?.let { if (!it.isCompleted) it.complete(true) }
-                            ws.send(JSONObject().put("type", "response.cancel").toString())
+                            ws?.send(JSONObject().put("type", "response.cancel").toString())
                         } else if (liveAsrOnlyMode && liveMicActive && activeTurnDeferred == null) {
-                            ws.send(JSONObject().put("type", "response.cancel").toString())
+                            ws?.send(JSONObject().put("type", "response.cancel").toString())
                             asrOnlyTurnId = activeTurnId
                             shouldDispatchLiveAsr = (asrOnlyTurnId > 0L)
                             fallbackLangSnap = activeFallbackLang
-                            audioEndSnap = if (activeTurnAudioEndMs > 0L) activeTurnAudioEndMs else SystemClock.elapsedRealtime()
+                            audioEndSnap = if (activeTurnAudioEndMs > 0L) activeTurnAudioEndMs else now
                             warmSnap = activeTurnWasWarm
                             activeTurnTextDone.set(true)
                         }
@@ -955,15 +1206,14 @@ object DoubaoSeedRealtimeClient {
                     if (shouldDispatchLiveAsr) {
                         val capturedTid = asrOnlyTurnId
                         asrSettleScope.launch {
-                            val settleStart = SystemClock.elapsedRealtime()
-                            // Wait specifically for transcription.completed (up to 380ms) so final words aren't clipped
-                            while (capturedTid !in completedTurnIds && SystemClock.elapsedRealtime() - settleStart < 380L) {
+                            val settleStart = clockMs()
+                            while (capturedTid !in completedTurnIds && clockMs() - settleStart < 380L) {
                                 delay(25L)
                             }
                             val finalTr = turnTranscripts[capturedTid].orEmpty().trim()
                             if (finalTr.isNotEmpty()) {
                                 val lastDelta = synchronized(stateLock) { activeTurnLastDeltaMs }
-                                val refEnd = if (lastDelta >= audioEndSnap) lastDelta else SystemClock.elapsedRealtime()
+                                val refEnd = if (lastDelta >= audioEndSnap) lastDelta else clockMs()
                                 val tailMs = (refEnd - audioEndSnap).coerceAtLeast(1L)
                                 val lang = detectLang(finalTr, fallbackLangSnap)
                                 liveListener?.onLiveAsrFinalized(
@@ -978,40 +1228,47 @@ object DoubaoSeedRealtimeClient {
                     }
                 }
 
-                "response.output_text.delta" -> {
-                    val delta = obj.optString("delta", "").ifEmpty { obj.optString("text", "") }
-                    if (delta.isEmpty()) return
-                    val qid = obj.optString("question_id", "")
-                    val now = SystemClock.elapsedRealtime()
+                "response.output_text.delta", "response.text.delta" -> {
+                    val piece = delta.ifEmpty { text }
+                    if (piece.isEmpty()) return
+                    val qid = questionId
+                    val now = clockMs()
+                    lastResponseCreatedMs = now
                     val (tid, partial, ttft, cb) = synchronized(stateLock) {
                         if (activeTurnAsrOnly || liveAsrOnlyMode) return
-                        // Ignore stale proactive-idle responses only when no live mic and no active turn
                         if (!liveMicActive && activeTurnDeferred == null) return
+                        if (activeTurnDeferred == null && (activeTurnId == 0L || (qid.isEmpty() && activeTurnTextDone.get()))) {
+                            activeTurnId = turnCounter.incrementAndGet()
+                            activeResponseText.setLength(0)
+                            activeTurnDoneText = ""
+                            activeTurnFirstTextMs = -1L
+                            activeTurnTextDone.set(false)
+                        }
                         val mappedTid = if (qid.isNotEmpty()) itemToTurnId[qid] ?: activeTurnId else activeTurnId
                         val refStart = if (activeTurnAudioEndMs > 0L) activeTurnAudioEndMs else now
                         if (activeTurnFirstTextMs < 0L) {
                             activeTurnFirstTextMs = (now - refStart).coerceAtLeast(1L)
                         }
-                        activeResponseText.append(delta)
+                        activeResponseText.append(piece)
                         Quad(mappedTid, activeResponseText.toString(), activeTurnFirstTextMs, activeOnDelta)
                     }
-                    // Suppress server-side [SKIP] own-voice token from flashing onto UI
                     if (com.psp.spacebubble.state.isSkippedOwnVoiceToken(partial)) return
                     cb?.invoke(partial, ttft)
                     liveListener?.onLiveTranslationDelta(tid, partial, ttft)
                 }
 
-                "response.output_text.done" -> {
-                    val doneText = obj.optString("text", "").ifEmpty { obj.optString("delta", "") }.trim()
-                    val qid = obj.optString("question_id", "")
-                    val now = SystemClock.elapsedRealtime()
+                "response.output_text.done", "response.text.done" -> {
+                    val doneText = text.ifEmpty { delta }.trim()
+                    val qid = questionId
+                    val now = clockMs()
+                    lastResponseCreatedMs = now
                     val (tid, finalOut, ttft, totalFromEnd, tr, fallbackLang, warm, cb) = synchronized(stateLock) {
                         if (activeTurnAsrOnly || liveAsrOnlyMode) {
-                            ws.send(JSONObject().put("type", "response.cancel").toString())
+                            ws?.send(JSONObject().put("type", "response.cancel").toString())
                             return
                         }
                         if (!liveMicActive && activeTurnDeferred == null) {
-                            ws.send(JSONObject().put("type", "response.cancel").toString())
+                            ws?.send(JSONObject().put("type", "response.cancel").toString())
                             return
                         }
                         val mappedTid = if (qid.isNotEmpty()) itemToTurnId[qid] ?: activeTurnId else activeTurnId
@@ -1059,26 +1316,118 @@ object DoubaoSeedRealtimeClient {
                             warm = warm,
                         )
                     }
-                    // Immediately cancel unused TTS audio playback so the persistent connection stays free for the next sentence!
-                    ws.send(JSONObject().put("type", "response.cancel").toString())
+                    ws?.send(JSONObject().put("type", "response.cancel").toString())
                 }
 
                 "response.canceled", "response.cancelled", "response.done" -> {
+                    val now = clockMs()
+                    var fallbackSnapshot: DoneSnapshot? = null
                     synchronized(stateLock) {
+                        if (
+                            type == "response.done" &&
+                            !activeTurnTextDone.get() &&
+                            !activeTurnAsrOnly &&
+                            !liveAsrOnlyMode &&
+                            (liveMicActive || activeTurnDeferred != null)
+                        ) {
+                            val out = activeTurnDoneText.ifEmpty { activeResponseText.toString().trim() }
+                            if (out.isNotEmpty()) {
+                                val refStart = if (activeTurnAudioEndMs > 0L) activeTurnAudioEndMs else now
+                                if (activeTurnFirstTextMs < 0L) {
+                                    activeTurnFirstTextMs = (now - refStart).coerceAtLeast(1L)
+                                }
+                                val dur = (now - refStart).coerceAtLeast(activeTurnFirstTextMs)
+                                val tr = turnTranscripts[activeTurnId].orEmpty()
+                                activeTurnDeferred?.let { if (!it.isCompleted) it.complete(true) }
+                                fallbackSnapshot = DoneSnapshot(
+                                    tid = activeTurnId,
+                                    out = out,
+                                    ttft = activeTurnFirstTextMs,
+                                    totalFromEnd = dur,
+                                    tr = tr,
+                                    fallbackLang = activeFallbackLang,
+                                    warm = activeTurnWasWarm,
+                                    cb = activeOnDelta,
+                                )
+                            }
+                        }
+                        activeTurnTextDone.set(true)
                         activeCancelDeferred?.let { if (!it.isCompleted) it.complete(true) }
+                    }
+                    fallbackSnapshot?.let { snap ->
+                        if (!com.psp.spacebubble.state.isSkippedOwnVoiceToken(snap.out)) {
+                            snap.cb?.invoke(snap.out, snap.ttft)
+                            val lang = detectLang(
+                                snap.tr.ifEmpty { snap.out },
+                                snap.fallbackLang,
+                                invertedIfNoTranscript = snap.tr.isEmpty(),
+                            )
+                            liveListener?.onLiveTranslationDone(
+                                turnId = snap.tid,
+                                transcript = snap.tr,
+                                translatedText = snap.out,
+                                detectedLang = lang,
+                                ttftMs = snap.ttft,
+                                totalMs = snap.totalFromEnd,
+                                warm = snap.warm,
+                            )
+                        }
                     }
                 }
 
                 "error" -> {
-                    val errMsg = obj.optJSONObject("error")?.optString("message", "")
-                        ?.ifEmpty { obj.optString("message", raw.take(160)) }
-                        ?: obj.optString("message", raw.take(160))
-                    Log.w(TAG, "Persistent Seed-Realtime error event: $errMsg")
+                    lastServerErrorDetail = if (errorCode.isNotEmpty()) "$errorCode: $errorMsg" else errorMsg
+                    safeLogW("Persistent Seed-Realtime error event ($errorCode): $errorMsg")
+                    if (!sessionReady) {
+                        sessionReadyDeferred?.let { if (!it.isCompleted) it.complete(false) }
+                    }
+                    synchronized(stateLock) {
+                        if (activeTurnDeferred == null) {
+                            activeTurnTextDone.set(true)
+                        }
+                    }
                     completePendingTurn(false)
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Error handling persistent WS frame: ${e.message}")
+            safeLogW("Error handling persistent WS event: ${e.message}")
+        }
+    }
+
+    internal fun attachSessionDeferredForTest(def: CompletableDeferred<Boolean>) {
+        sessionReady = false
+        sessionReadyDeferred = def
+    }
+
+    internal fun markSessionReadyForTest(ready: Boolean) {
+        sessionReady = ready
+    }
+
+    internal fun resetForTests() {
+        closeInternal("test_reset")
+        clearPendingLiveAudio()
+        clockMs = { SystemClock.elapsedRealtime() }
+        liveListener = null
+        liveMicActive = false
+        liveAsrOnlyMode = false
+        autoReconnectEnabled = true
+        lastConnectFailAtMs = 0L
+        lastServerErrorDetail = ""
+        turnCounter.set(0L)
+        itemToTurnId.clear()
+        turnTranscripts.clear()
+        completedTurnIds.clear()
+        synchronized(stateLock) {
+            activeTurnId = 0L
+            activeResponseText.setLength(0)
+            activeTurnDoneText = ""
+            activeTurnFirstTextMs = -1L
+            activeTurnTextDone.set(false)
+            activeTurnAsrOnly = false
+            activeTurnDeferred = null
+            activeTurnVadEndedDeferred = null
+            activeTurnAsrCompletedDeferred = null
+            activeCancelDeferred = null
         }
     }
 
@@ -1113,31 +1462,20 @@ object DoubaoSeedRealtimeClient {
         return clean
     }
 
-    private fun buildSessionInstructions(
-        foreignLang: ForeignLanguage,
-        direction: TranslationDirection,
-    ): String {
+    /**
+     * Always prompt Seed-Realtime as a clean, stateless-style symmetrical bilingual translator
+     * WITHOUT `[SKIP]` tokens. In multi-turn audio sessions, prompting an end-to-end speech model
+     * to emit `[SKIP]` poisons subsequent English turns spoken by the same user's voice.
+     * Single-direction own-voice filtering is enforced deterministically on the client via
+     * `input_audio_transcription` Unicode script checks and target-language output verification.
+     */
+    internal fun buildSessionInstructions(foreignLang: ForeignLanguage): String {
         val strictRule = "Each audio turn is an independent literal translation task; even if the speaker repeats the exact same phrase, translate it again literally. " +
             "Never reply conversationally, never ask clarifying or follow-up questions, never explain; output ONLY the translated text."
-        return when (direction) {
-            TranslationDirection.AUTO ->
-                "You are a simultaneous bilingual interpreter between Simplified Chinese and ${foreignLang.englishName} (${foreignLang.nativeName}). " +
-                    "When the speaker talks in Simplified Chinese, output ONLY the natural, concise ${foreignLang.englishName} (${foreignLang.nativeName}) translation. " +
-                    "When the speaker talks in ${foreignLang.englishName} (or any non-Chinese language), output ONLY the natural, concise Simplified Chinese translation. " +
-                    strictRule
-
-            TranslationDirection.FOREIGN_TO_ZH ->
-                "You are a one-way simultaneous interpreter translating ${foreignLang.englishName} (${foreignLang.nativeName}) into Simplified Chinese. " +
-                    "CRITICAL OWN-VOICE FILTER: If the speaker is speaking Chinese (Mandarin/Cantonese, or Chinese mixed with a few English words), DO NOT translate, paraphrase, or repeat it — output ONLY the exact token [SKIP] and nothing else. " +
-                    "Only when the speaker is speaking ${foreignLang.englishName} (${foreignLang.nativeName}), translate it into natural, concise Simplified Chinese. " +
-                    strictRule
-
-            TranslationDirection.ZH_TO_FOREIGN ->
-                "You are a one-way simultaneous interpreter translating Simplified Chinese into ${foreignLang.englishName} (${foreignLang.nativeName}). " +
-                    "CRITICAL OWN-VOICE FILTER: If the speaker is already speaking pure ${foreignLang.englishName} with no Chinese words, DO NOT translate or repeat it — output ONLY the exact token [SKIP] and nothing else. " +
-                    "Only when the speaker is speaking Chinese, translate it into natural, concise ${foreignLang.englishName} (${foreignLang.nativeName}). " +
-                    strictRule
-        }
+        return "You are a simultaneous bilingual interpreter between Simplified Chinese and ${foreignLang.englishName} (${foreignLang.nativeName}). " +
+            "When the speaker talks in Simplified Chinese, output ONLY the natural, concise ${foreignLang.englishName} (${foreignLang.nativeName}) translation. " +
+            "When the speaker talks in ${foreignLang.englishName} (or any non-Chinese language), output ONLY the natural, concise Simplified Chinese translation. " +
+            strictRule
     }
 
     private fun detectLang(text: String, fallback: String, invertedIfNoTranscript: Boolean = false): String {

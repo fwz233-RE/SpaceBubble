@@ -1,0 +1,280 @@
+{
+  "tensors": {
+    "post_det": {
+      "dimensions": [
+        1,
+        21
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "is_placeholder": true,
+      "usage": 6,
+      "flag": 263
+    },
+    "vst_left_image": {
+      "dimensions": [
+        326,
+        580
+      ],
+      "channels": 3,
+      "data_type": 1,
+      "is_placeholder": true,
+      "usage": 6,
+      "flag": 259
+    },
+    "vst_right_image": {
+      "dimensions": [
+        326,
+        580
+      ],
+      "channels": 3,
+      "data_type": 1,
+      "is_placeholder": true,
+      "usage": 6,
+      "flag": 259
+    },
+    "vst_timestamp": {
+      "dimensions": [
+        1
+      ],
+      "channels": 4,
+      "data_type": 5,
+      "is_placeholder": true,
+      "usage": 5
+    },
+    "vst_camera_matrix": {
+      "dimensions": [
+        3,
+        3
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "is_placeholder": true,
+      "usage": 6,
+      "flag": 263
+    },
+    "x1": {
+      "dimensions": [
+        1,
+        1
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "usage": 6,
+      "flag": 263,
+      "is_placeholder": false
+    },
+    "y1": {
+      "dimensions": [
+        1,
+        1
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "usage": 6,
+      "flag": 263,
+      "is_placeholder": false
+    },
+    "x2": {
+      "dimensions": [
+        1,
+        1
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "usage": 6,
+      "flag": 263,
+      "is_placeholder": false
+    },
+    "y2": {
+      "dimensions": [
+        1,
+        1
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "usage": 6,
+      "flag": 263,
+      "is_placeholder": false
+    },
+    "score": {
+      "dimensions": [
+        1,
+        1
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "usage": 6,
+      "flag": 263,
+      "is_placeholder": false
+    },
+    "center_x": {
+      "dimensions": [
+        1,
+        1
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "usage": 6,
+      "flag": 263,
+      "is_placeholder": false
+    },
+    "center_y": {
+      "dimensions": [
+        1,
+        1
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "usage": 6,
+      "flag": 263,
+      "is_placeholder": false
+    },
+    "image_point_mat": {
+      "dimensions": [
+        1,
+        2
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "usage": 6,
+      "flag": 263,
+      "is_placeholder": false
+    },
+    "image_point": {
+      "dimensions": [
+        1
+      ],
+      "channels": 2,
+      "data_type": 5,
+      "is_placeholder": false,
+      "usage": 1
+    },
+    "point_xyz_array": {
+      "dimensions": [
+        1
+      ],
+      "channels": 3,
+      "data_type": 6,
+      "is_placeholder": false,
+      "usage": 1
+    },
+    "frame_pose": {
+      "dimensions": [
+        4,
+        4
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "is_placeholder": true,
+      "usage": 6,
+      "flag": 263
+    },
+    "face_packet": {
+      "dimensions": [
+        1,
+        12
+      ],
+      "channels": 1,
+      "data_type": 6,
+      "is_placeholder": true,
+      "usage": 6,
+      "flag": 263
+    }
+  },
+  "operators": [
+    {
+      "type": "XR_SECURE_MR_OPERATOR_TYPE_JAVASCRIPT_PICO",
+      "inputs": [
+        {
+          "name": "det",
+          "tensor": "post_det"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "uv",
+          "tensor": "image_point_mat"
+        }
+      ],
+      "attrs": [
+        "var det;\nvar uv;\nvar score = det[4];\nvar x1 = det[0];\nvar y1 = det[1];\nvar x2 = det[2];\nvar y2 = det[3];\nvar boxW = x2 - x1;\nvar boxH = y2 - y1;\nvar e0x = det[6];\nvar e0y = det[7];\nvar e1x = det[9];\nvar e1y = det[10];\nvar nx = det[12];\nvar ny = det[13];\nvar mx = det[15];\nvar my = det[16];\nvar normW = boxW * 0.4413793;\nvar normH = boxH * 0.7852761;\nvar aspect = 0.0;\nif (normH > 1.0) { aspect = normW / normH; }\nvar edx = e1x - e0x;\nvar edy = e1y - e0y;\nvar eyeDistSq = edx * edx + edy * edy;\nvar minEyeSq = (boxW * 0.13) * (boxW * 0.13);\nvar maxEyeSq = (boxW * 0.90) * (boxW * 0.90);\nvar eyeMidX = (e0x + e1x) * 0.5;\nvar eyeMidY = (e0y + e1y) * 0.5;\nvar padX = boxW * 0.18;\nvar padY = boxH * 0.18;\nvar kpsInBox = e0x >= (x1 - padX) && e0x <= (x2 + padX) && e1x >= (x1 - padX) && e1x <= (x2 + padX) && nx >= (x1 - padX) && nx <= (x2 + padX) && mx >= (x1 - padX) && mx <= (x2 + padX) && eyeMidY >= (y1 - padY) && my <= (y2 + padY);\nvar verticalAnatomy = (my - eyeMidY) >= (boxH * 0.11) && ny >= (eyeMidY - boxH * 0.10) && ny <= (my + boxH * 0.08);\nvar isPlausibleFace = score >= 0.50 && boxW >= 22.0 && boxH >= 18.0 && boxW <= 450.0 && boxH <= 305.0 && aspect >= 0.52 && aspect <= 1.72 && eyeDistSq >= minEyeSq && eyeDistSq <= maxEyeSq && kpsInBox && verticalAnatomy;\nif (isPlausibleFace) {\n  var cx = (eyeMidX + nx) * 0.5;\n  var cy = (eyeMidY + ny) * 0.5;\n  if (cx < x1) { cx = x1; }\n  if (cx > x2) { cx = x2; }\n  if (cy < y1) { cy = y1; }\n  if (cy > y2) { cy = y2; }\n  uv[0] = (cx + 0.5) - ((cx + 0.5) % 1.0);\n  uv[1] = (cy + 0.5) - ((cy + 0.5) % 1.0);\n} else {\n  uv[0] = 0.0;\n  uv[1] = 0.0;\n}\n"
+      ]
+    },
+    {
+      "type": "XR_SECURE_MR_OPERATOR_TYPE_ASSIGNMENT_PICO",
+      "inputs": [
+        {
+          "tensor": "image_point_mat"
+        }
+      ],
+      "outputs": [
+        {
+          "tensor": "image_point"
+        }
+      ]
+    },
+    {
+      "type": "XR_SECURE_MR_OPERATOR_TYPE_UV_TO_3D_IN_CAM_SPACE_PICO",
+      "inputs": [
+        {
+          "tensor": "image_point"
+        },
+        {
+          "tensor": "vst_timestamp"
+        },
+        {
+          "tensor": "vst_camera_matrix"
+        },
+        {
+          "tensor": "vst_left_image"
+        },
+        {
+          "tensor": "vst_right_image"
+        }
+      ],
+      "outputs": [
+        {
+          "tensor": "point_xyz_array"
+        }
+      ]
+    },
+    {
+      "type": "XR_SECURE_MR_OPERATOR_TYPE_JAVASCRIPT_PICO",
+      "inputs": [
+        {
+          "name": "det",
+          "tensor": "post_det"
+        },
+        {
+          "name": "point",
+          "tensor": "point_xyz_array"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "anchor",
+          "tensor": "frame_pose"
+        },
+        {
+          "name": "packet",
+          "tensor": "face_packet"
+        }
+      ],
+      "attrs": [
+        "var det;\nvar point;\nvar anchor;\nvar packet;\nvar score = det[4];\nvar x1 = det[0];\nvar y1 = det[1];\nvar x2 = det[2];\nvar y2 = det[3];\nvar boxW = x2 - x1;\nvar boxH = y2 - y1;\nvar e0x = det[6];\nvar e0y = det[7];\nvar e1x = det[9];\nvar e1y = det[10];\nvar nx = det[12];\nvar ny = det[13];\nvar mx = det[15];\nvar my = det[16];\nvar normW = boxW * 0.4413793;\nvar normH = boxH * 0.7852761;\nvar aspect = 0.0;\nif (normH > 1.0) { aspect = normW / normH; }\nvar edx = e1x - e0x;\nvar edy = e1y - e0y;\nvar eyeDistSq = edx * edx + edy * edy;\nvar minEyeSq = (boxW * 0.13) * (boxW * 0.13);\nvar maxEyeSq = (boxW * 0.90) * (boxW * 0.90);\nvar eyeMidX = (e0x + e1x) * 0.5;\nvar eyeMidY = (e0y + e1y) * 0.5;\nvar padX = boxW * 0.18;\nvar padY = boxH * 0.18;\nvar kpsInBox = e0x >= (x1 - padX) && e0x <= (x2 + padX) && e1x >= (x1 - padX) && e1x <= (x2 + padX) && nx >= (x1 - padX) && nx <= (x2 + padX) && mx >= (x1 - padX) && mx <= (x2 + padX) && eyeMidY >= (y1 - padY) && my <= (y2 + padY);\nvar verticalAnatomy = (my - eyeMidY) >= (boxH * 0.11) && ny >= (eyeMidY - boxH * 0.10) && ny <= (my + boxH * 0.08);\nvar isPlausibleFace = score >= 0.50 && boxW >= 22.0 && boxH >= 18.0 && boxW <= 450.0 && boxH <= 305.0 && aspect >= 0.52 && aspect <= 1.72 && eyeDistSq >= minEyeSq && eyeDistSq <= maxEyeSq && kpsInBox && verticalAnatomy;\nvar px = 0.0;\nvar py = 0.0;\nvar rawPz = -6.0;\nvar pz = -6.0;\nvar s = 0.0001;\nvar zScale = 0.0001;\nvar vFlag = 0.0;\nvar vScore = 0.0;\nvar outX1 = 0.0;\nvar outY1 = 0.0;\nvar outX2 = 0.0;\nvar outY2 = 0.0;\nif (isPlausibleFace) {\n  px = point[0];\n  py = -point[1];\n  rawPz = point[2];\n  pz = point[2] + 0.02;\n  var h = boxH;\n  if (h < 1.0) { h = 1.0; }\n  s = h / 1200.0;\n  if (s < 0.02) { s = 0.02; }\n  zScale = 0.001;\n  vFlag = 1.0;\n  vScore = score;\n  outX1 = x1;\n  outY1 = y1;\n  outX2 = x2;\n  outY2 = y2;\n}\nanchor[0] = s;\nanchor[1] = 0.0;\nanchor[2] = 0.0;\nanchor[3] = px;\nanchor[4] = 0.0;\nanchor[5] = s;\nanchor[6] = 0.0;\nanchor[7] = py;\nanchor[8] = 0.0;\nanchor[9] = 0.0;\nanchor[10] = zScale;\nanchor[11] = pz;\nanchor[12] = 0.0;\nanchor[13] = 0.0;\nanchor[14] = 0.0;\nanchor[15] = 1.0;\npacket[0] = 1.0;\npacket[1] = vFlag;\npacket[2] = vScore;\npacket[3] = px;\npacket[4] = py;\npacket[5] = rawPz;\npacket[6] = outX1;\npacket[7] = outY1;\npacket[8] = outX2;\npacket[9] = outY2;\npacket[10] = s;\npacket[11] = pz;\n"
+      ]
+    }
+  ],
+  "inputs": [
+    "post_det",
+    "vst_left_image",
+    "vst_right_image",
+    "vst_timestamp",
+    "vst_camera_matrix"
+  ],
+  "outputs": [
+    "frame_pose",
+    "face_packet"
+  ]
+}

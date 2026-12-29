@@ -56,6 +56,7 @@ import com.psp.spacebubble.state.OfflineNmtTier
 import com.psp.spacebubble.state.SpaceBubbleStore
 import com.psp.spacebubble.state.TranslationDirection
 import com.psp.spacebubble.state.TranslationEngine
+import com.psp.spacebubble.translation.DoubaoSeedRealtimeClient
 import com.psp.spacebubble.translation.LocalLlamaTranslator
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -380,6 +381,7 @@ fun TranscriptConsoleWindow() {
                                             )
                                             isFetchingTrial = false
                                             res.onSuccess { filled ->
+                                                DoubaoSeedRealtimeClient.clearUnreachableCooldown()
                                                 SpaceBubbleStore.updateApiSettings { filled.settings }
                                                 if (SpaceBubbleStore.state.value.engine == TranslationEngine.OFFLINE_EDGE) {
                                                     SpaceBubbleStore.selectEngine(TranslationEngine.DOUBAO_CLOUD)
@@ -498,6 +500,7 @@ fun TranscriptConsoleWindow() {
                         TextField(
                             value = state.apiSettings.doubaoApiKey,
                             onValueChange = { key ->
+                                DoubaoSeedRealtimeClient.clearUnreachableCooldown()
                                 val updated = state.apiSettings.copy(doubaoApiKey = key)
                                 SpaceBubbleStore.updateApiSettings { updated }
                                 ApiConfigStore.save(context, updated)
