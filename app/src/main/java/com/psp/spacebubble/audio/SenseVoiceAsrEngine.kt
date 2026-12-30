@@ -741,18 +741,23 @@ object SenseVoiceAsrEngine {
     }
 
     /**
-     * Zero-wait 100ms raw PCM16 16kHz microphone streamer for full-duplex simultaneous
-     * cloud translation (Doubao Seed-Realtime persistent WebSocket). Pushes every 100ms
-     * chunk immediately without waiting for local 800ms silence endpointing.
+     * Hardware-paced 20ms (320 samples = 640 bytes @ 16kHz s16le) continuous PCM16 microphone
+     * streamer aligned with Volcengine Doubao Seed-Realtime (`v3/realtime`) best practices:
+     * 1. Zero 100ms client chunking delay: every 20ms micro-frame streams immediately on speech.
+     * 2. Continuous isochronous clock: during silence, emits a 20ms digital-zero heartbeat callback
+     *    so the server VAD clock advances smoothly at 1:1 real-time without ambient-noise
+     *    hallucinations or SAMI `52000033 AudioServerNoAudioInputTooLongError` disconnects.
+     * 3. 20ms breath-pause resolution: detects natural ~160ms inter-clause breath dips during long
+     *    continuous speech/videos for zero-syllable-loss turn boundary commits.
      */
     @SuppressLint("MissingPermission")
-    fun startLivePcm100msStream(
+    fun startLivePcm20msStream(
         scope: CoroutineScope,
         onStatus: (String) -> Unit,
-        onChunk100ms: (ByteArray) -> Unit,
+        onSpeechFrame20ms: (ByteArray) -> Unit,
+        onSilenceFrame20ms: (inVadTail: Boolean) -> Unit = {},
         onSpeechSegmentEnded: () -> Unit = {},
-        onIdleKeepalive: () -> Unit = {},
-        onPeriodicTurnBoundary: () -> Unit = {},
+        onBreathPause: (continuousSpeechMs: Long) -> Unit = {},
     ) {
         val previousJob = lastActiveOrStoppingMicJob ?: micJob
         val launchedJob = scope.launch(Dispatchers.IO) {
@@ -777,88 +782,86 @@ object SenseVoiceAsrEngine {
                     return@withLock
                 }
 
-                val chunkShorts = ShortArray(1600) // 100ms @ 16kHz
-                val byteBuf = ByteBuffer.allocate(chunkShorts.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-                val preRoll = ArrayDeque<ByteArray>(4) // 400ms speech-onset pre-roll so soft initial consonants are never clipped
-                val cleanZero100ms = ByteArray(chunkShorts.size * 2)
-                val baseOnsetRms = if (isEmu) 0.0065 else 0.0074
-                val baseSustainRms = if (isEmu) 0.0052 else 0.0058
-                var ambientRms = if (isEmu) 0.0025 else 0.0042
+                // Official Doubao Realtime optimal frame: 20ms @ 16kHz mono 16-bit = 320 samples = 640 bytes
+                val frameShorts = ShortArray(320)
+                val byteBuf = ByteBuffer.allocate(frameShorts.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                // 8 x 20ms = 160ms cold speech-onset pre-roll so soft initial consonants are never clipped
+                // without bursting >160ms of queued packets onto a live 20ms WebSocket
+                val preRoll = ArrayDeque<ByteArray>(8)
+                val baseOnsetRms = if (isEmu) 0.0062 else 0.0072
+                val baseSustainRms = if (isEmu) 0.0040 else 0.0046
+                var ambientRms = if (isEmu) 0.0025 else 0.0040
                 var inSpeechWindow = false
-                var speechActiveChunks = 0
-                var quietChunksAfterSpeech = 0
-                var idleChunksSinceKeepalive = 0
+                var speechActiveFrames = 0
+                var quietFramesAfterSpeech = 0
 
                 try {
                     recorder.startRecording()
-                    onStatus("实时收音已就绪（$micSourceLabel · 100ms 零延迟推流）…")
+                    onStatus("实时收音已就绪（$micSourceLabel · 20ms 连续直推流）…")
                     while (isActive) {
-                        val read = recorder.read(chunkShorts, 0, chunkShorts.size)
-                        if (read <= 0) continue
-                        val rawRms = computeRms(chunkShorts, read)
+                        var collected = 0
+                        while (collected < frameShorts.size && isActive) {
+                            val r = recorder.read(frameShorts, collected, frameShorts.size - collected)
+                            if (r <= 0) break
+                            collected += r
+                        }
+                        if (collected <= 0) continue
+
+                        val rawRms = computeRms(frameShorts, collected)
                         if (!isEmu) {
-                            applyFarFieldGentleGain(chunkShorts, read, rawRms)
+                            applyFarFieldGentleGain(frameShorts, collected, rawRms)
                         }
                         byteBuf.clear()
-                        for (i in 0 until read) {
-                            byteBuf.putShort(chunkShorts[i])
+                        for (i in 0 until collected) {
+                            byteBuf.putShort(frameShorts[i])
                         }
-                        val frameBytes = byteBuf.array().copyOf(read * 2)
+                        val frameBytes = byteBuf.array().copyOf(collected * 2)
 
-                        val onsetThreshold = maxOf(baseOnsetRms, ambientRms * 2.15)
-                        val sustainThreshold = maxOf(baseSustainRms, ambientRms * 1.62)
+                        val onsetThreshold = maxOf(baseOnsetRms, ambientRms * 2.10)
+                        val sustainThreshold = maxOf(baseSustainRms, ambientRms * 1.45)
 
                         if (!inSpeechWindow && rawRms >= onsetThreshold) {
                             while (preRoll.isNotEmpty()) {
-                                onChunk100ms(preRoll.removeFirst())
+                                onSpeechFrame20ms(preRoll.removeFirst())
                             }
                             inSpeechWindow = true
-                            speechActiveChunks = 1
-                            quietChunksAfterSpeech = 0
-                            idleChunksSinceKeepalive = 0
-                            onChunk100ms(frameBytes)
+                            speechActiveFrames = 1
+                            quietFramesAfterSpeech = 0
+                            onSpeechFrame20ms(frameBytes)
                         } else if (inSpeechWindow && rawRms >= sustainThreshold) {
-                            speechActiveChunks++
-                            quietChunksAfterSpeech = 0
-                            onChunk100ms(frameBytes)
+                            speechActiveFrames++
+                            quietFramesAfterSpeech = 0
+                            onSpeechFrame20ms(frameBytes)
                         } else if (inSpeechWindow) {
-                            quietChunksAfterSpeech++
-                            if (quietChunksAfterSpeech <= 3) {
-                                // First 300ms of natural inter-word pause: keep real audio so ZERO words are ever clipped
-                                onChunk100ms(frameBytes)
-                                if (speechActiveChunks >= 260 && quietChunksAfterSpeech == 2) {
-                                    speechActiveChunks = 0
-                                    onPeriodicTurnBoundary()
+                            quietFramesAfterSpeech++
+                            if (quietFramesAfterSpeech <= 44) {
+                                // Keep continuous 1:1 20ms real audio across natural comma & clause pauses up to 880ms
+                                // ("Excuse me, where is..." / "Hello! How are you...") so soft words ("where is") are
+                                // never replaced by 0x00 zeros or hit by a mid-sentence pre-roll burst!
+                                onSpeechFrame20ms(frameBytes)
+                                if (quietFramesAfterSpeech == 8) {
+                                    onBreathPause(speechActiveFrames * 20L)
                                 }
                             } else {
-                                // Append 800ms (8 chunks) of crisp digital silence after real quiet pause so server VAD
-                                // deterministically crosses its ~750ms endpoint window, then arm commit watchdog.
-                                val zeroFrame = if (read * 2 == cleanZero100ms.size) cleanZero100ms else ByteArray(read * 2)
-                                onChunk100ms(zeroFrame)
-                                if (quietChunksAfterSpeech >= 11) {
-                                    inSpeechWindow = false
-                                    speechActiveChunks = 0
-                                    quietChunksAfterSpeech = 0
-                                    idleChunksSinceKeepalive = 0
-                                    preRoll.clear()
-                                    onSpeechSegmentEnded()
-                                }
+                                inSpeechWindow = false
+                                speechActiveFrames = 0
+                                quietFramesAfterSpeech = 0
+                                preRoll.clear()
+                                onSilenceFrame20ms(true)
+                                onSpeechSegmentEnded()
                             }
                         } else {
-                            // Slowly track headset fan / room ambient noise floor only while outside speech
+                            // Outside speech: track ambient noise floor, keep 160ms pre-roll armed, and feed
+                            // continuous 20ms digital-zero clock so server VAD never starves or disconnects
                             val clampedSample = rawRms.coerceIn(0.0020, 0.0160)
                             ambientRms = (ambientRms * 0.92 + clampedSample * 0.08).coerceIn(0.0025, 0.0155)
-                            if (preRoll.size >= 4) preRoll.removeFirst()
+                            if (preRoll.size >= 8) preRoll.removeFirst()
                             preRoll.addLast(frameBytes)
-                            idleChunksSinceKeepalive++
-                            if (idleChunksSinceKeepalive >= 35) {
-                                idleChunksSinceKeepalive = 0
-                                onIdleKeepalive()
-                            }
+                            onSilenceFrame20ms(false)
                         }
                     }
                 } catch (e: Exception) {
-                    Log.e(TAG, "Live 100ms PCM stream ended", e)
+                    Log.e(TAG, "Live 20ms PCM stream ended", e)
                 } finally {
                     try {
                         recorder.stop()
@@ -866,6 +869,123 @@ object SenseVoiceAsrEngine {
                     }
                     recorder.release()
                 }
+            }
+        }
+        micJob = launchedJob
+        lastActiveOrStoppingMicJob = launchedJob
+    }
+
+    /**
+     * Replays a raw 16kHz mono PCM16 file through the exact same 20ms (320-sample / 640-byte)
+     * live microphone RMS/VAD/silence-clock state machine at 1:1 wall-clock cadence (debug verification).
+     */
+    fun simulateLivePcm20msFromFile(
+        scope: CoroutineScope,
+        pcmFile: File,
+        onSpeechFrame20ms: (ByteArray) -> Unit,
+        onSilenceFrame20ms: (inVadTail: Boolean) -> Unit,
+        onSpeechSegmentEnded: () -> Unit,
+        onBreathPause: (continuousSpeechMs: Long) -> Unit,
+        onCompleted: () -> Unit = {},
+    ) {
+        val previousJob = lastActiveOrStoppingMicJob ?: micJob
+        val launchedJob = scope.launch(Dispatchers.IO) {
+            if (previousJob != null) {
+                try {
+                    previousJob.cancelAndJoin()
+                } catch (_: Exception) {
+                }
+            }
+            micSessionMutex.withLock {
+                if (!pcmFile.exists()) return@withLock
+                val allBytes = pcmFile.readBytes()
+                val frameShorts = ShortArray(320)
+                val byteBuf = ByteBuffer.allocate(640).order(ByteOrder.LITTLE_ENDIAN)
+                val preRoll = ArrayDeque<ByteArray>(8)
+                val baseOnsetRms = 0.0062
+                val baseSustainRms = 0.0040
+                var ambientRms = 0.0025
+                var inSpeechWindow = false
+                var speechActiveFrames = 0
+                var quietFramesAfterSpeech = 0
+                val startWallMs = SystemClock.elapsedRealtime()
+                var frameIndex = 0L
+                var offset = 0
+
+                while (offset + 640 <= allBytes.size && isActive) {
+                    val srcBb = ByteBuffer.wrap(allBytes, offset, 640).order(ByteOrder.LITTLE_ENDIAN)
+                    for (i in 0 until 320) {
+                        frameShorts[i] = srcBb.getShort()
+                    }
+                    offset += 640
+                    frameIndex++
+
+                    val rawRms = computeRms(frameShorts, 320)
+                    byteBuf.clear()
+                    for (i in 0 until 320) {
+                        byteBuf.putShort(frameShorts[i])
+                    }
+                    val frameBytes = byteBuf.array().copyOf(640)
+                    val onsetThreshold = maxOf(baseOnsetRms, ambientRms * 2.10)
+                    val sustainThreshold = maxOf(baseSustainRms, ambientRms * 1.45)
+
+                    if (!inSpeechWindow && rawRms >= onsetThreshold) {
+                        while (preRoll.isNotEmpty()) {
+                            onSpeechFrame20ms(preRoll.removeFirst())
+                        }
+                        inSpeechWindow = true
+                        speechActiveFrames = 1
+                        quietFramesAfterSpeech = 0
+                        onSpeechFrame20ms(frameBytes)
+                    } else if (inSpeechWindow && rawRms >= sustainThreshold) {
+                        speechActiveFrames++
+                        quietFramesAfterSpeech = 0
+                        onSpeechFrame20ms(frameBytes)
+                    } else if (inSpeechWindow) {
+                        quietFramesAfterSpeech++
+                        if (quietFramesAfterSpeech <= 44) {
+                            onSpeechFrame20ms(frameBytes)
+                            if (quietFramesAfterSpeech == 8) {
+                                onBreathPause(speechActiveFrames * 20L)
+                            }
+                        } else {
+                            inSpeechWindow = false
+                            speechActiveFrames = 0
+                            quietFramesAfterSpeech = 0
+                            preRoll.clear()
+                            onSilenceFrame20ms(true)
+                            onSpeechSegmentEnded()
+                        }
+                    } else {
+                        val clampedSample = rawRms.coerceIn(0.0020, 0.0160)
+                        ambientRms = (ambientRms * 0.92 + clampedSample * 0.08).coerceIn(0.0025, 0.0155)
+                        if (preRoll.size >= 8) preRoll.removeFirst()
+                        preRoll.addLast(frameBytes)
+                        onSilenceFrame20ms(false)
+                    }
+
+                    val waitMs = (frameIndex * 20L) - (SystemClock.elapsedRealtime() - startWallMs)
+                    if (waitMs >= 10L) {
+                        delay(waitMs)
+                    }
+                }
+                // Feed 1.3s (65 x 20ms) post-clip silence clock so final spoken turn settles cleanly on server VAD
+                for (tailIdx in 1..65) {
+                    if (!isActive) break
+                    frameIndex++
+                    if (inSpeechWindow) {
+                        inSpeechWindow = false
+                        onSilenceFrame20ms(true)
+                        onSpeechSegmentEnded()
+                    } else {
+                        onSilenceFrame20ms(false)
+                    }
+                    val waitMs = (frameIndex * 20L) - (SystemClock.elapsedRealtime() - startWallMs)
+                    if (waitMs >= 10L) {
+                        delay(waitMs)
+                    }
+                }
+                onCompleted()
             }
         }
         micJob = launchedJob

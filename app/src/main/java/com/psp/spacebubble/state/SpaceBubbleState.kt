@@ -1107,6 +1107,16 @@ object SpaceBubbleStore {
         }
     }
 
+    fun clearHistoryOnly() {
+        _state.update {
+            it.copy(
+                history = emptyList(),
+                activeBubble = null,
+                liveNextOriginal = "",
+            )
+        }
+    }
+
     internal fun resetForTests() {
         nextMsgId = 1L
         clockMs = { System.nanoTime() / 1_000_000L }

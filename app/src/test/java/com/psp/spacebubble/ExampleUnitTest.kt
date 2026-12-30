@@ -1104,4 +1104,137 @@ class ExampleUnitTest {
         assertFalse(DoubaoSeedRealtimeClient.isConnected())
         assertFalse(DoubaoSeedRealtimeClient.isRecentlyUnreachable())
     }
+
+    @Test
+    fun firstPrinciplesDoubao20ms_zeroFrameExact640B_nativeOneHop_midStreamCircuitBreaker_and_directionPrompt() {
+        // 1. Precomputed 20ms silence payload must decode to exact 640 zero bytes (16kHz * 0.02s * 2B)
+        val decodedZero = java.util.Base64.getDecoder().decode(DoubaoSeedRealtimeClient.ZERO_20MS_BASE64)
+        assertEquals(DoubaoSeedRealtimeClient.FRAME_BYTES_20MS, decodedZero.size)
+        assertEquals(640, decodedZero.size)
+        assertTrue(decodedZero.all { it == 0.toByte() })
+
+        // 2. Direction-locked Chinese interpreter instructions must cover all 3 directions without [SKIP]
+        for (lang in ForeignLanguage.entries) {
+            for (dir in TranslationDirection.entries) {
+                val prompt = DoubaoSeedRealtimeClient.buildSessionInstructions(lang, dir)
+                assertFalse(prompt.contains("[SKIP]", ignoreCase = true))
+                assertTrue(prompt.contains("同声传译"))
+                assertTrue(prompt.contains("问句守恒"))
+            }
+        }
+
+        // 3. Mid-stream anti-chat circuit breaker catches unprompted assistant replies while passing valid translations
+        assertTrue(
+            DoubaoOutputGuard.needsMidStreamAbort(
+                transcript = "Tell me a funny joke",
+                cleanedPartial = "好的，从前有个人",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+        assertFalse(
+            DoubaoOutputGuard.needsMidStreamAbort(
+                transcript = "Sure, let's test the new camera.",
+                cleanedPartial = "好的，我们来测试一下新相机。",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+        assertTrue(
+            DoubaoOutputGuard.needsMidStreamAbort(
+                transcript = "Thank you very much",
+                cleanedPartial = "不客气！",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+        assertFalse(
+            DoubaoOutputGuard.needsStatelessRepair(
+                transcript = "Thank you very much",
+                cleanedTranslation = "非常感谢。",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+        // Lagging 1-2 word partial ASR transcript must NEVER false-abort ahead 1-hop audio translation!
+        assertFalse(
+            DoubaoOutputGuard.needsMidStreamAbort(
+                transcript = "Excuse me",
+                cleanedPartial = "打扰一下，请问最近的地铁站在哪里？",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+        // Declarative English statement must NOT trigger an invented counter-question
+        assertTrue(
+            DoubaoOutputGuard.needsStatelessRepair(
+                transcript = "I bought this camera lens yesterday.",
+                cleanedTranslation = "真不错，你买的是什么焦段的镜头呢？",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+
+        // 4. Native 1-hop Doubao streaming (`liveAsrOnlyMode = false`):
+        //    - Turn 1 attempts to chat -> `abortTurnForStatelessRepair(1L)` blocks residual chatbot deltas/done
+        //    - Turn 2 normal translation -> streams 1-hop deltas and completion directly!
+        DoubaoSeedRealtimeClient.resetForTests()
+        var clock = 80_000L
+        DoubaoSeedRealtimeClient.clockMs = { clock }
+        DoubaoSeedRealtimeClient.markSessionReadyForTest(true)
+        DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(false)
+        DoubaoSeedRealtimeClient.setLiveMicActive(true)
+
+        val seenDeltas = mutableListOf<Pair<Long, String>>()
+        val seenDones = mutableListOf<Pair<Long, String>>()
+        DoubaoSeedRealtimeClient.setLiveListener(object : DoubaoLiveStreamListener {
+            override fun onConnectionState(connected: Boolean, detail: String) {}
+            override fun onTurnStarted(turnId: Long, itemId: String) {}
+            override fun onLiveTranscript(turnId: Long, itemId: String, transcript: String, detectedLang: String) {}
+            override fun onLiveTranslationDelta(turnId: Long, partialText: String, ttftMs: Long) {
+                seenDeltas.add(turnId to partialText)
+                if (partialText.contains("我是豆包")) {
+                    DoubaoSeedRealtimeClient.abortTurnForStatelessRepair(turnId)
+                }
+            }
+            override fun onLiveTranslationDone(
+                turnId: Long,
+                transcript: String,
+                translatedText: String,
+                detectedLang: String,
+                ttftMs: Long,
+                totalMs: Long,
+                warm: Boolean,
+            ) {
+                seenDones.add(turnId to translatedText)
+            }
+        })
+
+        // Turn 1: Chatty reply aborted mid-stream -> subsequent delta and done for turn 1 must be suppressed!
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "conversation.item.input_audio_transcription.started", itemId = "t_chat")
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "conversation.item.input_audio_transcription.completed", itemId = "t_chat", transcript = "Who are you?")
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.created", questionId = "t_chat")
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.output_text.delta", questionId = "t_chat", delta = "我是豆包")
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.output_text.delta", questionId = "t_chat", delta = "，很高兴为你服务！")
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.output_text.done", questionId = "t_chat", text = "我是豆包，很高兴为你服务！")
+        assertTrue("Aborted chatty turn 1 must never emit onLiveTranslationDone", seenDones.none { it.first == 1L })
+        assertEquals("Aborted chatty turn 1 must suppress post-abort deltas", 1, seenDeltas.count { it.first == 1L })
+
+        // Turn 2: Normal literal 1-hop translation streams straight through!
+        clock += 250L
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "conversation.item.input_audio_transcription.started", itemId = "t_ok")
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "conversation.item.input_audio_transcription.completed", itemId = "t_ok", transcript = "This camera sensor is phenomenal.")
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.created", questionId = "t_ok")
+        clock += 180L
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.output_text.delta", questionId = "t_ok", delta = "这颗相机传感器")
+        clock += 60L
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.output_text.done", questionId = "t_ok", text = "这颗相机传感器太惊艳了。")
+        assertEquals(listOf(2L to "这颗相机传感器太惊艳了。"), seenDones)
+    }
 }

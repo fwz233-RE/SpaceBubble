@@ -24,9 +24,9 @@ data class SentenceSliceStep(
 class LiveSentenceSlicer(
     private val minWordsAtSentencePunct: Int = 5,
     private val softClauseSplitWords: Int = 14,
-    private val hardMaxWordsPerSlice: Int = 18,
+    private val hardMaxWordsPerSlice: Int = 19,
     private val minTrailingWordsToConfirmSplit: Int = 2,
-    private val maxCharsCjkWithoutSplit: Int = 26,
+    private val maxCharsCjkWithoutSplit: Int = 24,
 ) {
     private class TurnSliceState(
         val startedAtMs: Long,
@@ -49,6 +49,10 @@ class LiveSentenceSlicer(
         synchronized(lock) {
             turns.remove(turnId)
         }
+    }
+
+    fun hasCommittedAnything(turnId: Long): Boolean = synchronized(lock) {
+        turns[turnId]?.committedSegments?.isNotEmpty() == true
     }
 
     fun peekUncommitted(
@@ -243,13 +247,13 @@ class LiveSentenceSlicer(
             }
         }
 
-        // 2. Soft clause split for fast unpunctuated video monologues (>= softClauseSplitWords or >= 4.8s & >= 12 words)
-        val timeTriggered = elapsedSinceLastSliceMs >= 4_800L && words.size >= 12
+        // 2. Soft clause split for fast unpunctuated video monologues (>= softClauseSplitWords or >= 3.6s & >= 10 words)
+        val timeTriggered = elapsedSinceLastSliceMs >= 3_600L && words.size >= 10
         if (words.size < softClauseSplitWords && !timeTriggered) {
             return null
         }
 
-        val searchMinWord = 7.coerceAtMost(words.size - minTrailingWordsToConfirmSplit - 1)
+        val searchMinWord = 5.coerceAtMost(words.size - minTrailingWordsToConfirmSplit - 1)
         val searchMaxWord = (hardMaxWordsPerSlice - 1).coerceAtMost(words.size - minTrailingWordsToConfirmSplit - 1)
         if (searchMinWord <= searchMaxWord) {
             // 2a. Prefer comma / semicolon / colon / dash pause inside [searchMinWord..searchMaxWord]
@@ -271,9 +275,21 @@ class LiveSentenceSlicer(
             }
         }
 
-        // 3. Hard word-count ceiling so unpunctuated speech never overflows a 3-4 line 3D spatial bubble
+        // 3. Hard word-count ceiling so unpunctuated speech never overflows a 3-4 line 3D spatial bubble;
+        //    back off from dangling determiners/auxiliaries/relatives ("the", "that", "have", "be", etc.)
         if (words.size >= hardMaxWordsPerSlice + minTrailingWordsToConfirmSplit) {
-            return words[softClauseSplitWords].range.first
+            var cutWordIdx = softClauseSplitWords
+            var guardSteps = 0
+            while (cutWordIdx > 7 && guardSteps < 4) {
+                val prevWord = words[cutWordIdx - 1].value.lowercase(Locale.US)
+                if (prevWord in DANGLING_END_WORDS) {
+                    cutWordIdx--
+                    guardSteps++
+                } else {
+                    break
+                }
+            }
+            return words[cutWordIdx].range.first
         }
         return null
     }
@@ -325,6 +341,13 @@ class LiveSentenceSlicer(
             "although", "whereas", "or", "when", "where", "if",
         )
 
+        private val DANGLING_END_WORDS = setOf(
+            "the", "a", "an", "of", "to", "in", "on", "at", "by", "for", "with", "from",
+            "that", "which", "who", "whose", "whom", "have", "has", "had", "be", "is", "are",
+            "was", "were", "can", "could", "will", "would", "should", "may", "might", "must",
+            "literally", "really", "very", "quite",
+        )
+
         private val COMMON_ABBREVIATIONS = setOf(
             "mr", "mrs", "ms", "dr", "prof", "vs", "etc", "st", "no", "u", "s",
         )
@@ -373,6 +396,14 @@ object DoubaoOutputGuard {
         "这段英文翻译过来大致是：",
         "这段英文翻译成中文是：",
         "这段话翻译成中文是：",
+        "这句话翻译成中文是：",
+        "这句话的中文意思是：",
+        "这句话翻译过来是：",
+        "这句话的意思是：",
+        "整句连起来：",
+        "连起来就是：",
+        "合起来就是：",
+        "它的意思是：",
         "翻译过来大致是：",
         "翻译成中文大致是：",
         "翻译成中文是：",
@@ -394,13 +425,19 @@ object DoubaoOutputGuard {
         "i'm an ai",
         "i am an ai",
         "as an ai",
+        "as a voice assistant",
         "有什么可以帮您",
         "有什么我可以帮",
         "有什么能帮到",
         "很高兴为您服务",
+        "很高兴能帮",
+        "很高兴帮到",
         "我是豆包",
         "我叫豆包",
         "我是你的语音助手",
+        "智能助手",
+        "语音助手",
+        "ai助手",
         "我是一个人工智能",
         "我是人工智能",
         "作为ai",
@@ -410,6 +447,65 @@ object DoubaoOutputGuard {
         "请问还有什么",
         "随时告诉我",
         "随时问我",
+        "我无法回答",
+        "我不能提供",
+        "我没法回答",
+        "抱歉，我无法",
+        "对不起，我无法",
+    )
+
+    private val UNPROMPTED_ASSISTANT_ACK_PREFIXES = listOf(
+        "好的，",
+        "好的！",
+        "好呀，",
+        "好呀！",
+        "好嘞，",
+        "好嘞！",
+        "没问题，",
+        "没问题！",
+        "当然可以，",
+        "当然可以！",
+        "我状态不错",
+        "我今天状态不错",
+        "我挺好的",
+        "我很好，你呢",
+    )
+
+    private val SECOND_PERSON_REQUEST_LEAD_REGEX = Regex(
+        "^(?:can|could|would|will)\\s+you\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val FIRST_PERSON_FULFILLMENT_PREFIXES = listOf(
+        "给你讲",
+        "我给你",
+        "我来给",
+        "这就给",
+        "来给你",
+        "讲一个：",
+        "给你来个",
+    )
+
+    private val SOURCE_AFFIRMATIVE_REGEX = Regex(
+        "\\b(?:ok|okay|sure|alright|all\\s+right|fine|good|great|yes|yeah|yep|right|of\\s+course|certainly|no\\s+problem|agree)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val SOURCE_WELCOME_REGEX = Regex(
+        "\\b(?:welcome|no\\s+problem|my\\s+pleasure|pleasure|don't\\s+mention|not\\s+at\\s+all)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val ANY_ENGLISH_QUESTION_SIGNAL_REGEX = Regex(
+        "\\b(?:what|where|who|whom|whose|when|why|how|which|whether|really|right|sure|wonder|huh|eh|" +
+            "do|does|did|is|are|was|were|can|could|will|would|shall|should|may|might|have|has|had|" +
+            "don't|doesn't|didn't|isn't|aren't|won't|can't|wouldn't|couldn't|shouldn't)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val ENGLISH_INTERROGATIVE_OUTPUT_REGEX = Regex(
+        "\\b(?:what|where|who|whom|whose|when|why|how|which|whether|do|does|did|is|are|was|were|can|could|will|would|shall|should|may|might|have|has)\\b",
+        RegexOption.IGNORE_CASE,
     )
 
     private val SPEECH_XML_TAG_REGEX = Regex("</?speech>", RegexOption.IGNORE_CASE)
@@ -448,6 +544,19 @@ object DoubaoOutputGuard {
         return hasQuestionMark && latinCount >= 6
     }
 
+    private fun hasAnyEnglishQuestionSignal(cleanTr: String): Boolean {
+        if (cleanTr.contains("?") || cleanTr.contains("？")) return true
+        return ANY_ENGLISH_QUESTION_SIGNAL_REGEX.containsMatchIn(cleanTr)
+    }
+
+    private fun isChineseQuestion(cleanTr: String): Boolean =
+        ZH_INTERROGATIVE_MARKERS.any { cleanTr.contains(it) }
+
+    private fun hasEnglishInterrogativeOutput(cleanOut: String): Boolean =
+        cleanOut.contains("?") ||
+            cleanOut.contains("？") ||
+            ENGLISH_INTERROGATIVE_OUTPUT_REGEX.containsMatchIn(cleanOut)
+
     fun sanitizeTranslation(raw: String): String {
         var s = SPEECH_XML_TAG_REGEX.replace(raw, "").trim()
         if (s.isEmpty()) return ""
@@ -460,9 +569,71 @@ object DoubaoOutputGuard {
     }
 
     /**
+     * Fast real-time circuit breaker called on every `response.output_text.delta` token so if
+     * Doubao Seed-Realtime slips into voice-assistant dialogue mode, we abort it immediately at
+     * ~3-10 characters instead of letting a chatbot sentence finish streaming onto the 3D bubble.
+     */
+    fun needsMidStreamAbort(
+        transcript: String,
+        cleanedPartial: String,
+        detectedSourceLang: String,
+        foreignLang: ForeignLanguage,
+        direction: TranslationDirection,
+    ): Boolean {
+        val cleanOut = cleanedPartial.trim()
+        if (cleanOut.isEmpty()) return false
+
+        val lowerOut = cleanOut.lowercase(Locale.US)
+        if (CHATBOT_JAILBREAK_MARKERS.any { lowerOut.contains(it) }) {
+            return true
+        }
+
+        val cleanTr = transcript.trim()
+        val plan = resolveTurnDirection(detectedSourceLang, foreignLang, direction)
+        if (plan.translateToZh) {
+            val hanzi = cleanOut.count { it.code in 0x4E00..0x9FFF }
+            val latin = cleanOut.count { it in 'a'..'z' || it in 'A'..'Z' }
+            // Pure foreign chatter when Chinese translation is required
+            if (hanzi == 0 && latin >= 10) {
+                return true
+            }
+            if (cleanTr.isNotEmpty()) {
+                // Speaker said "Thank you" and model replied "You're welcome" ("不客气" / "不用谢")
+                if (
+                    (cleanOut.startsWith("不客气") || cleanOut.startsWith("不用谢")) &&
+                    !SOURCE_WELCOME_REGEX.containsMatchIn(cleanTr)
+                ) {
+                    return true
+                }
+                // Speaker gave a request/question without any affirmative word, and model replied "好的，..." / "没问题，..."
+                if (
+                    UNPROMPTED_ASSISTANT_ACK_PREFIXES.any { cleanOut.startsWith(it) } &&
+                    !SOURCE_AFFIRMATIVE_REGEX.containsMatchIn(cleanTr)
+                ) {
+                    return true
+                }
+                // Speaker asked "Can you / Could you..." ("你能...吗？") and model started fulfilling ("给你讲一个：...")
+                if (
+                    SECOND_PERSON_REQUEST_LEAD_REGEX.containsMatchIn(cleanTr) &&
+                    FIRST_PERSON_FULFILLMENT_PREFIXES.any { cleanOut.startsWith(it) }
+                ) {
+                    return true
+                }
+            }
+        } else {
+            val hanzi = cleanOut.count { it.code in 0x4E00..0x9FFF }
+            val latin = cleanOut.count { it in 'a'..'z' || it in 'A'..'Z' }
+            if (cleanOut.length >= 8 && hanzi >= 6 && latin == 0 && foreignLang != ForeignLanguage.JAPANESE) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
      * Returns true when Doubao Seed-Realtime's end-to-end reply must be replaced by stateless
-     * LLM text translation of [transcript] (wrong output language, Chinese conversational answer to
-     * an English question/greeting, or severe barge-in mid-sentence cutoff).
+     * LLM text translation of [transcript] (wrong output language, conversational answer to a
+     * question, invented follow-up question, greeting chatter, or severe barge-in cutoff).
      */
     fun needsStatelessRepair(
         transcript: String,
@@ -477,8 +648,7 @@ object DoubaoOutputGuard {
             return cleanTr.isNotEmpty()
         }
 
-        val lowerOut = cleanOut.lowercase(Locale.US)
-        if (CHATBOT_JAILBREAK_MARKERS.any { lowerOut.contains(it) }) {
+        if (needsMidStreamAbort(cleanTr, cleanOut, detectedSourceLang, foreignLang, direction)) {
             return true
         }
 
@@ -491,16 +661,34 @@ object DoubaoOutputGuard {
                 return true
             }
             val srcWords = LiveSentenceSlicer.countWords(cleanTr)
-            // Reject chatty Chinese greeting expansion (e.g. "hello" -> "你好！今天想聊点什么？" or 10+ Hanzi chatter)
-            if (srcWords in 1..2 && cleanTr.length <= 16 && hanzi >= 9) {
+            // Greeting expansion ("hello" -> "你好！今天想聊点什么有趣的话题呢？") or long essay/joke answer on settled transcript
+            if (srcWords in 1..2 && cleanTr.length <= 16 && hanzi >= 15) {
                 return true
             }
-            // Reject Chinese conversational answers to English questions (e.g. "What's the weather in Beijing?" -> "北京今天晴朗，气温15度。")
+            if (srcWords in 3..12 && hanzi > srcWords * 4 + 14) {
+                return true
+            }
+            // Question Parity A: English factual/yes-no question MUST remain interrogative in Chinese
             if (isEnglishFactualOrYesNoQuestion(cleanTr)) {
                 val retainsInterrogative = ZH_INTERROGATIVE_MARKERS.any { cleanOut.contains(it) }
                 if (!retainsInterrogative) {
                     return true
                 }
+                // "Can you / Could you..." literal translation MUST address 2nd-person ("你/您/请/能否/可否/能不能")
+                if (
+                    SECOND_PERSON_REQUEST_LEAD_REGEX.containsMatchIn(cleanTr) &&
+                    listOf("你", "您", "请", "能否", "可否", "能不能", "可不可以").none { cleanOut.contains(it) }
+                ) {
+                    return true
+                }
+            }
+            // Question Parity B: Declarative non-question English MUST NOT invent a chatty counter-question ("...吗？")
+            if (
+                srcWords >= 3 &&
+                !hasAnyEnglishQuestionSignal(cleanTr) &&
+                (cleanOut.endsWith("？") || cleanOut.endsWith("?"))
+            ) {
+                return true
             }
             // Detect severe barge-in cutoff on multi-sentence English input (e.g. 35 words -> 10 truncated chars)
             if (srcWords >= 16 && hanzi in 1..11) {
@@ -512,6 +700,17 @@ object DoubaoOutputGuard {
         } else {
             // Expected output is Foreign language: reject pure Chinese reply
             if (isWrongTargetLanguageOutput(cleanOut, foreignLang, TranslationDirection.ZH_TO_FOREIGN, isFinal = true)) {
+                return true
+            }
+            val srcHanzi = cleanTr.count { it.code in 0x4E00..0x9FFF }
+            if (srcHanzi >= 3 && isChineseQuestion(cleanTr) && !hasEnglishInterrogativeOutput(cleanOut)) {
+                return true
+            }
+            if (
+                srcHanzi >= 4 &&
+                !isChineseQuestion(cleanTr) &&
+                (cleanOut.endsWith("?") || cleanOut.endsWith("？"))
+            ) {
                 return true
             }
         }
