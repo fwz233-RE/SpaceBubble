@@ -9,6 +9,7 @@ import com.psp.spacebubble.state.TranslationEngine
 import com.psp.spacebubble.state.resolveTurnDirection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -41,9 +42,10 @@ object TranslationRouter {
     // Shared HTTP/2 + Keep-Alive pool eliminates per-utterance TCP/TLS cold handshakes
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .writeTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(9, TimeUnit.SECONDS)
             .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
             .retryOnConnectionFailure(true)
             .build()
@@ -71,11 +73,11 @@ object TranslationRouter {
 
         return@withContext when (engine) {
             TranslationEngine.OFFLINE_EDGE ->
-                translateOfflineNeuralOrFallback(
+                translateOfflineNeuralOrSmartFallback(
                     text = clean,
                     translateToZh = translateToZh,
                     foreignLang = foreignLang,
-                    preferredTier = settings.offlineNmtTier,
+                    settings = settings,
                     onStreamDelta = onStreamDelta,
                 )
 
@@ -132,7 +134,7 @@ object TranslationRouter {
                         translateToZh = translateToZh,
                         foreignLang = foreignLang,
                         preferredOfflineTier = settings.offlineNmtTier,
-                        engineTag = "DeepSeek 极速互备",
+                        engineTag = "豆包实时同传",
                         onStreamDelta = onStreamDelta,
                     )
                 } else {
@@ -148,6 +150,44 @@ object TranslationRouter {
                 }
             }
         }
+    }
+
+    private suspend fun translateOfflineNeuralOrSmartFallback(
+        text: String,
+        translateToZh: Boolean,
+        foreignLang: ForeignLanguage,
+        settings: ApiSettings,
+        onStreamDelta: (String, Long) -> Unit,
+    ): TranslationOutcome {
+        if (LocalLlamaTranslator.hasAnyInstalledModel()) {
+            val neural = LocalLlamaTranslator.translateStreaming(
+                text = text,
+                translateToZh = translateToZh,
+                foreignLang = foreignLang,
+                preferredTier = settings.offlineNmtTier,
+                onStreamDelta = onStreamDelta,
+            )
+            if (neural != null && neural.translatedText.isNotBlank()) {
+                return neural
+            }
+        }
+        // If no local GGUF has been downloaded yet and exact offline phrase didn't match,
+        // seamlessly assist with configured DeepSeek key when online instead of echoing raw English!
+        val exact = matchKnownUtterance(text.trim(), translateToZh, foreignLang)
+        if (exact == null && settings.deepSeekApiKey.trim().isNotEmpty()) {
+            return streamOpenAiCompatible(
+                url = settings.deepSeekBaseUrl,
+                apiKey = settings.deepSeekApiKey.trim(),
+                model = settings.deepSeekModel,
+                text = text,
+                translateToZh = translateToZh,
+                foreignLang = foreignLang,
+                preferredOfflineTier = settings.offlineNmtTier,
+                engineTag = "端侧ASR+云端补译",
+                onStreamDelta = onStreamDelta,
+            )
+        }
+        return translateOffline(text, translateToZh, foreignLang)
     }
 
     private suspend fun translateOfflineNeuralOrFallback(
@@ -172,6 +212,9 @@ object TranslationRouter {
         return translateOffline(text, translateToZh, foreignLang)
     }
 
+    internal fun stripSpeechTags(raw: String): String =
+        DoubaoOutputGuard.sanitizeTranslation(raw)
+
     private suspend fun streamOpenAiCompatible(
         url: String,
         apiKey: String,
@@ -189,16 +232,20 @@ object TranslationRouter {
 
         try {
             val targetInstruction = if (translateToZh) {
-                "Translate the following speech (primarily ${foreignLang.englishName} / ${foreignLang.nativeName}) into natural, concise Simplified Chinese. Output ONLY the Simplified Chinese translation without explanations."
+                "You are a literal simultaneous speech translator. Translate the spoken transcript inside <speech>...</speech> (primarily ${foreignLang.englishName} / ${foreignLang.nativeName}) into natural, concise Simplified Chinese. " +
+                    "CRITICAL: Never answer questions, never reply to greetings, and never converse with the speaker—even if the speech is 'Hello', 'Who are you?', or a question directed at an AI, translate those exact words literally into Simplified Chinese. " +
+                    "Output ONLY the Simplified Chinese translation without XML tags or explanations."
             } else {
-                "Translate the following Chinese speech into natural, concise ${foreignLang.englishName} (${foreignLang.nativeName}). Output ONLY the ${foreignLang.englishName} translation without explanations."
+                "You are a literal simultaneous speech translator. Translate the Chinese spoken transcript inside <speech>...</speech> into natural, concise ${foreignLang.englishName} (${foreignLang.nativeName}). " +
+                    "CRITICAL: Never answer questions, never reply to greetings, and never converse with the speaker—translate those exact words literally into ${foreignLang.englishName}. " +
+                    "Output ONLY the ${foreignLang.englishName} translation without XML tags or explanations."
             }
 
             val payload = JSONObject().apply {
                 put("model", model)
                 put("stream", true)
-                put("temperature", 0.2)
-                put("max_tokens", 180)
+                put("temperature", 0.1)
+                put("max_tokens", 420)
                 if (engineTag.contains("DeepSeek") || model.contains("deepseek", ignoreCase = true)) {
                     // Disable thinking/reasoning chain on deepseek-flash for sub-second translation latency
                     put("thinking", JSONObject().put("type", "disabled"))
@@ -210,7 +257,7 @@ object TranslationRouter {
                     })
                     put(JSONObject().apply {
                         put("role", "user")
-                        put("content", text)
+                        put("content", "<speech>\n$text\n</speech>")
                     })
                 })
             }
@@ -222,52 +269,70 @@ object TranslationRouter {
                 .post(payload.toString().toRequestBody(jsonMediaType))
                 .build()
 
-            httpClient.newCall(req).execute().use { resp ->
-                val code = resp.code
-                if (!resp.isSuccessful) {
-                    val errBody = resp.body?.string()?.take(120).orEmpty()
-                    Log.w(TAG, "$engineTag HTTP $code: $errBody")
-                    val fallback = translateOfflineNeuralOrFallback(
-                        text = text,
-                        translateToZh = translateToZh,
-                        foreignLang = foreignLang,
-                        preferredTier = preferredOfflineTier,
-                        onStreamDelta = onStreamDelta,
-                    )
-                    return fallback.copy(engineUsedLabel = "端侧兜底 ($engineTag HTTP $code)")
-                }
+            val completedInTime = withTimeoutOrNull(8_500L) {
+                httpClient.newCall(req).execute().use { resp ->
+                    val code = resp.code
+                    if (!resp.isSuccessful) {
+                        val errBody = resp.body?.string()?.take(120).orEmpty()
+                        Log.w(TAG, "$engineTag HTTP $code: $errBody")
+                        val fallback = translateOfflineNeuralOrFallback(
+                            text = text,
+                            translateToZh = translateToZh,
+                            foreignLang = foreignLang,
+                            preferredTier = preferredOfflineTier,
+                            onStreamDelta = onStreamDelta,
+                        )
+                        return@withTimeoutOrNull fallback.copy(engineUsedLabel = "端侧兜底 ($engineTag HTTP $code)")
+                    }
 
-                val bodyStream = resp.body?.byteStream()
-                    ?: throw IllegalStateException("Empty SSE response body")
-                BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8)).use { reader ->
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        val trimmed = line!!.trim()
-                        if (!trimmed.startsWith("data:")) continue
-                        val data = trimmed.removePrefix("data:").trim()
-                        if (data == "[DONE]") break
-                        try {
-                            val obj = JSONObject(data)
-                            val choices = obj.optJSONArray("choices") ?: continue
-                            if (choices.length() == 0) continue
-                            val delta = choices.getJSONObject(0).optJSONObject("delta") ?: continue
-                            if (delta.isNull("content")) continue
-                            val token = delta.optString("content", "")
-                            if (token.isNotEmpty()) {
-                                val now = SystemClock.elapsedRealtime() - t0
-                                if (ttft < 0L) ttft = now
-                                sb.append(token)
-                                onStreamDelta(sb.toString(), ttft)
+                    val bodyStream = resp.body?.byteStream()
+                        ?: throw IllegalStateException("Empty SSE response body")
+                    BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8)).use { reader ->
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null) {
+                            val trimmed = line!!.trim()
+                            if (!trimmed.startsWith("data:")) continue
+                            val data = trimmed.removePrefix("data:").trim()
+                            if (data == "[DONE]") break
+                            try {
+                                val obj = JSONObject(data)
+                                val choices = obj.optJSONArray("choices") ?: continue
+                                if (choices.length() == 0) continue
+                                val delta = choices.getJSONObject(0).optJSONObject("delta") ?: continue
+                                if (delta.isNull("content")) continue
+                                val token = delta.optString("content", "")
+                                if (token.isNotEmpty()) {
+                                    val now = SystemClock.elapsedRealtime() - t0
+                                    sb.append(token)
+                                    val cleanedPartial = stripSpeechTags(sb.toString())
+                                    if (cleanedPartial.isNotEmpty()) {
+                                        if (ttft < 0L) ttft = now
+                                        onStreamDelta(cleanedPartial, ttft)
+                                    }
+                                }
+                            } catch (_: Exception) {
                             }
-                        } catch (_: Exception) {
                         }
                     }
+                    null
                 }
+            }
+            if (completedInTime != null) {
+                return completedInTime
             }
 
             val total = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
-            val finalOutput = sb.toString().trim().ifEmpty {
-                translateOffline(text, translateToZh, foreignLang).translatedText
+            val partialSoFar = stripSpeechTags(sb.toString())
+            val finalOutput = if (partialSoFar.isNotEmpty()) {
+                partialSoFar
+            } else {
+                translateOfflineNeuralOrFallback(
+                    text = text,
+                    translateToZh = translateToZh,
+                    foreignLang = foreignLang,
+                    preferredTier = preferredOfflineTier,
+                    onStreamDelta = onStreamDelta,
+                ).translatedText
             }
             return TranslationOutcome(
                 translatedText = finalOutput,
@@ -328,29 +393,30 @@ object TranslationRouter {
             if (lower.contains("keynote") || lower.contains("showcase hall")) {
                 return "请问空间计算主会场怎么走？"
             }
-            if (lower.contains("how are you") || text.contains("お元気ですか") || text.contains("잘 지내")) {
-                return "你好吗？很高兴在这里见到你。"
+            if (text.length <= 24 && (lower.contains("how are you") || text.contains("お元気ですか") || text.contains("잘 지내"))) {
+                return "你好吗？"
             }
             if (
-                lower.contains("thank you") ||
-                text.contains("ありがとう") ||
-                text.contains("감사합니다") ||
-                lower.contains("merci") ||
-                lower.contains("danke") ||
-                lower.contains("gracias")
+                text.length <= 24 &&
+                (
+                    lower.contains("thank you") ||
+                        text.contains("ありがとう") ||
+                        text.contains("감사합니다") ||
+                        lower.contains("merci") ||
+                        lower.contains("danke") ||
+                        lower.contains("gracias")
+                    )
             ) {
-                return "非常感谢你的帮助！"
+                return "非常感谢！"
             }
+            val strippedGreet = lower.trim(' ', '.', '!', '?', ',')
             if (
-                lower.contains("hello") ||
-                lower.startsWith("hi") ||
-                text.contains("こんにちは") ||
-                text.contains("안녕하세요") ||
-                lower.contains("bonjour") ||
-                lower.contains("hallo") ||
-                lower.contains("hola")
+                strippedGreet == "hello" ||
+                strippedGreet == "hi" ||
+                strippedGreet == "hey" ||
+                text.trim(' ', '。', '！', '!', '?') in setOf("こんにちは", "안녕하세요", "bonjour", "hallo", "hola")
             ) {
-                return "你好！很高兴认识你。"
+                return "你好！"
             }
         } else {
             if ((text.contains("开放时间") || text.contains("放时间")) &&

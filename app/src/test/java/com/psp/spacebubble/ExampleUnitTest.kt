@@ -19,7 +19,10 @@ import com.psp.spacebubble.state.hasEnoughSpeechForLivePreview
 import com.psp.spacebubble.state.isWrongTargetLanguageOutput
 import com.psp.spacebubble.state.shouldFilterOwnVoiceForLockedDirection
 import com.psp.spacebubble.translation.DoubaoLiveStreamListener
+import com.psp.spacebubble.translation.DoubaoOutputGuard
 import com.psp.spacebubble.translation.DoubaoSeedRealtimeClient
+import com.psp.spacebubble.translation.LiveSentenceSlicer
+import com.psp.spacebubble.translation.TranslationRouter
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -612,5 +615,493 @@ class ExampleUnitTest {
         assertEquals(2L, enTurnId)
         assertEquals("Hello, can you recognize my English now?", enTranscript)
         assertEquals("你好，现在能识别我的英文了吗？", zhTranslation)
+    }
+
+    @Test
+    fun liveSentenceSlicer_splitsContinuousVideoMonologue_and_repairsGluedAsrBoundaries() {
+        val repaired = LiveSentenceSlicer.normalizeAsrSpacing(
+            "this new sensorThis whole system here,but iPhone 18 Pro Max and DeepSeek stay intact.sure.now let us test"
+        )
+        assertTrue(repaired.contains("sensor. This whole"))
+        assertTrue(repaired.contains("iPhone 18 Pro Max"))
+        assertTrue(repaired.contains("DeepSeek"))
+        assertTrue(repaired.contains("sure. now"))
+
+        val monologue = "on the back. sure. now i also do want to give a run or up, and there's a lot of others " +
+            "that have had like really really high end camera systems. we all know they have huge sensors, huge megapixel counts, " +
+            "but out of nowhere the moto signature 27 blew me away. i wasn't really expecting it to blow me away. " +
+            "i have tested other past couple years, their flagships have been fine in the camera department, " +
+            "this new sensorThis whole system here, triple cameras. Phenomenal. With a tiny bit of tuning, " +
+            "could literally be the best smartphone camera system that i tried this year, which is crazy to say " +
+            "this is available in the US. That's amazing."
+
+        val slicer = LiveSentenceSlicer()
+        val words = monologue.split(" ")
+        val cumulative = StringBuilder()
+        val allSlices = mutableListOf<String>()
+        var clock = 1_000L
+
+        for (w in words) {
+            if (cumulative.isNotEmpty()) cumulative.append(' ')
+            cumulative.append(w)
+            clock += 240L
+            val step = slicer.onPartialTranscript(turnId = 7L, rawTranscript = cumulative.toString(), nowMs = clock)
+            allSlices.addAll(step.committedSlices)
+        }
+        val tail = slicer.flushRemainder(turnId = 7L, rawTranscript = cumulative.toString(), nowMs = clock + 300L)
+        if (tail.isNotBlank()) allSlices.add(tail)
+        // Second flush on same turnId must return empty (prevents duplicate paragraph cards!)
+        assertEquals("", slicer.flushRemainder(turnId = 7L, rawTranscript = cumulative.toString(), nowMs = clock + 400L))
+
+        assertTrue("Expected >= 6 progressive sentences, got ${allSlices.size}: $allSlices", allSlices.size >= 6)
+        for (slice in allSlices) {
+            val wc = LiveSentenceSlicer.countWords(slice)
+            assertTrue("Each slice must stay concise for 3D bubble (got $wc words: \"$slice\")", wc <= 22)
+        }
+    }
+
+    @Test
+    fun doubaoOutputGuard_catchesHelloChatbotReply_stripsMetaPrefix_and_purgesZombiePlaceholders() {
+        // 1. "hello" -> "Hi there! How can I help you today?" in FOREIGN_TO_ZH must trigger stateless repair!
+        assertTrue(
+            DoubaoOutputGuard.needsStatelessRepair(
+                transcript = "hello",
+                cleanedTranslation = "Hi there! How can I help you today?",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+
+        // 2. Meta-chatter prefix stripped cleanly
+        val stripped = DoubaoOutputGuard.sanitizeTranslation("你发的这段英文，翻译过来大致是：给我看看18 Pro Max")
+        assertEquals("给我看看18 Pro Max", stripped)
+
+        // 3. Valid Chinese translation passes cleanly without unnecessary fallback
+        assertFalse(
+            DoubaoOutputGuard.needsStatelessRepair(
+                transcript = "Mark films with cameras for a living.",
+                cleanedTranslation = "Mark靠拍摄影像为生。",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+
+        // 4. Orphaned placeholder cards ("翻译中…" / "边说边识中…") are purged while real translations remain intact
+        val realId = SpaceBubbleStore.pushBubble(
+            speaker = SpeakerId.ALEX_EN,
+            originalText = "Hello world",
+            translatedText = "你好，世界",
+            engineLabel = "DeepSeek",
+            latencyMs = 320L,
+            isStreaming = false,
+        )
+        val zombieId = SpaceBubbleStore.pushBubble(
+            speaker = SpeakerId.ALEX_EN,
+            originalText = "unfinished streaming speech",
+            translatedText = "边说边识中…",
+            engineLabel = "云端流式ASR",
+            latencyMs = 0L,
+            isStreaming = true,
+        )
+        assertEquals(2, SpaceBubbleStore.state.value.history.size)
+        SpaceBubbleStore.discardOrphanedPlaceholders(listOf(realId, zombieId))
+        assertEquals(1, SpaceBubbleStore.state.value.history.size)
+        assertEquals("你好，世界", SpaceBubbleStore.state.value.history.single().translatedText)
+    }
+
+    @Test
+    fun doubaoAntiChat_silencesVoiceAssistantReplies_and_catchesChineseQuestionAnswers() {
+        DoubaoSeedRealtimeClient.resetForTests()
+        var fakeClock = 50_000L
+        DoubaoSeedRealtimeClient.clockMs = { fakeClock }
+        DoubaoSeedRealtimeClient.markSessionReadyForTest(true)
+        DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(true)
+        DoubaoSeedRealtimeClient.setLiveMicActive(true)
+
+        val finalizedAsrTurns = mutableListOf<Pair<Long, String>>()
+        val leakedChatbotDeltas = mutableListOf<String>()
+        val leakedChatbotFinals = mutableListOf<String>()
+
+        DoubaoSeedRealtimeClient.setLiveListener(object : DoubaoLiveStreamListener {
+            override fun onConnectionState(connected: Boolean, detail: String) {}
+            override fun onTurnStarted(turnId: Long, itemId: String) {}
+            override fun onLiveTranscript(turnId: Long, itemId: String, transcript: String, detectedLang: String) {}
+            override fun onLiveTranslationDelta(turnId: Long, partialText: String, ttftMs: Long) {
+                leakedChatbotDeltas.add(partialText)
+            }
+            override fun onLiveTranslationDone(
+                turnId: Long,
+                transcript: String,
+                translatedText: String,
+                detectedLang: String,
+                ttftMs: Long,
+                totalMs: Long,
+                warm: Boolean,
+            ) {
+                leakedChatbotFinals.add(translatedText)
+            }
+            override fun onLiveAsrFinalized(
+                turnId: Long,
+                transcript: String,
+                detectedLang: String,
+                tailLatencyMs: Long,
+                warm: Boolean,
+            ) {
+                finalizedAsrTurns.add(turnId to transcript)
+            }
+        })
+
+        // Order A: transcription.completed arrives BEFORE response.created, followed by chatty S2S reply tokens
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "conversation.item.input_audio_transcription.started", itemId = "q_1")
+        fakeClock += 120L
+        DoubaoSeedRealtimeClient.handleParsedEvent(
+            null,
+            "conversation.item.input_audio_transcription.completed",
+            itemId = "q_1",
+            transcript = "What is the weather like in Beijing today?",
+        )
+        fakeClock += 30L
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.created")
+        // Even if server sends conversational Chinese reply tokens before response.cancel takes effect, client drops 100% of them!
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.output_text.delta", questionId = "q_1", delta = "北京今天晴朗，")
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.output_text.done", questionId = "q_1", text = "北京今天晴朗，气温大约15度。")
+
+        assertTrue("Zero chatty deltas may leak in ASR+stateless-NMT mode", leakedChatbotDeltas.isEmpty())
+        assertTrue("Zero chatty finals may leak in ASR+stateless-NMT mode", leakedChatbotFinals.isEmpty())
+        assertEquals(listOf(1L to "What is the weather like in Beijing today?"), finalizedAsrTurns)
+
+        // Order B: response.created arrives BEFORE transcription.completed -> dispatches immediately when completed arrives (once!)
+        fakeClock += 200L
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "conversation.item.input_audio_transcription.started", itemId = "q_2")
+        fakeClock += 40L
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.created")
+        fakeClock += 70L
+        DoubaoSeedRealtimeClient.handleParsedEvent(
+            null,
+            "conversation.item.input_audio_transcription.completed",
+            itemId = "q_2",
+            transcript = "Who are you and what can you do?",
+        )
+        assertEquals(2, finalizedAsrTurns.size)
+        assertEquals(2L to "Who are you and what can you do?", finalizedAsrTurns[1])
+
+        // Fallback DoubaoOutputGuard also catches Chinese conversational answers to English questions & chatty hello replies
+        assertTrue(
+            DoubaoOutputGuard.needsStatelessRepair(
+                transcript = "What is the weather like in Beijing today?",
+                cleanedTranslation = "北京今天晴朗，气温大约15度，非常适合外出。",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+        assertTrue(
+            DoubaoOutputGuard.needsStatelessRepair(
+                transcript = "hello",
+                cleanedTranslation = "你好！今天想聊点什么？",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+        // While literal Chinese question & greeting translations pass cleanly!
+        assertFalse(
+            DoubaoOutputGuard.needsStatelessRepair(
+                transcript = "What is the weather like in Beijing today?",
+                cleanedTranslation = "今天北京的天气怎么样？",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+        assertFalse(
+            DoubaoOutputGuard.needsStatelessRepair(
+                transcript = "hello",
+                cleanedTranslation = "你好！",
+                detectedSourceLang = "en",
+                foreignLang = ForeignLanguage.ENGLISH,
+                direction = TranslationDirection.FOREIGN_TO_ZH,
+            )
+        )
+        assertEquals("今天北京的天气怎么样？", TranslationRouter.stripSpeechTags("<speech>今天北京的天气怎么样？</speech>"))
+    }
+
+    @Test
+    fun fourAuditFixes_stopMicKeepsInFlightNmt_fifoShownHoldNoFlash_japaneseKanji_and_keyMerge() {
+        var fakeClock = 10_000L
+        SpaceBubbleStore.clockMs = { fakeClock }
+        SpaceBubbleStore.setListeningMic(true)
+
+        // 1. Stop-mic preserves in-flight "翻译中…" card while purging uncommitted "边说边识中…" ASR placeholder
+        val uncommittedAsrId = SpaceBubbleStore.pushBubble(
+            speaker = SpeakerId.ALEX_EN,
+            originalText = "half spoken",
+            translatedText = "边说边识中…",
+            engineLabel = "云端流式ASR",
+            latencyMs = 0L,
+            isStreaming = true,
+        )
+        val inFlightNmtId = SpaceBubbleStore.pushBubble(
+            speaker = SpeakerId.ALEX_EN,
+            originalText = "This camera sensor is truly phenomenal.",
+            translatedText = "翻译中…",
+            engineLabel = "豆包实时同传",
+            latencyMs = 80L,
+            isStreaming = true,
+        )
+        assertTrue(uncommittedAsrId > 0L && inFlightNmtId > 0L)
+        SpaceBubbleStore.setListeningMic(false, "已停止麦克风收音")
+        assertEquals(listOf(inFlightNmtId), SpaceBubbleStore.state.value.history.map { it.id })
+
+        // 300ms later cloud translation finishes -> must land cleanly on activeBubble & history!
+        fakeClock += 300L
+        SpaceBubbleStore.updateBubbleTranslation(
+            id = inFlightNmtId,
+            translatedText = "这颗相机传感器真的太惊艳了。",
+            latencyMs = 310L,
+            engineLabel = "豆包实时同传 · TTFT 230ms",
+            isStreaming = false,
+        )
+        assertEquals("这颗相机传感器真的太惊艳了。", SpaceBubbleStore.state.value.activeBubble?.translatedText)
+        assertEquals(fakeClock, SpaceBubbleStore.state.value.activeBubble?.shownOnBubbleAtMs)
+
+        // 2. Queued fast-video sentences promote in strict FIFO order with full on-screen reading hold (never 0.1s flash or skipped!)
+        // Sentence 2 arrives 200ms into Sentence 1's hold; Sentence 3 arrives 700ms into Sentence 1's hold.
+        fakeClock += 200L // t = 10_500 (200ms after Sentence 1 shown at 10_300)
+        val s2Id = SpaceBubbleStore.pushBubble(
+            speaker = SpeakerId.ALEX_EN,
+            originalText = "Triple cameras on the back.",
+            translatedText = "背面配备了三摄系统。",
+            engineLabel = "豆包实时同传",
+            latencyMs = 240L,
+            isStreaming = false,
+        )
+        fakeClock += 500L // t = 11_000 (700ms after Sentence 1 shown)
+        val s3Id = SpaceBubbleStore.pushBubble(
+            speaker = SpeakerId.ALEX_EN,
+            originalText = "Available in the US today.",
+            translatedText = "今天已在美国开售。",
+            engineLabel = "豆包实时同传",
+            latencyMs = 250L,
+            isStreaming = false,
+        )
+        assertTrue(s2Id > 0L && s3Id > 0L)
+        // Sentence 1 is still pinned during its backlog-paced 1150ms hold
+        assertEquals("这颗相机传感器真的太惊艳了。", SpaceBubbleStore.state.value.activeBubble?.translatedText)
+
+        // Cross Sentence 1's 1150ms backlog hold -> promotePendingBubbleIfReady MUST show Sentence 2 first (FIFO, never skipping s2!)
+        fakeClock = 10_300L + SpaceBubbleStore.QUEUED_READABLE_HOLD_MS + 20L // t = 11_470
+        assertTrue(SpaceBubbleStore.promotePendingBubbleIfReady())
+        assertEquals("背面配备了三摄系统。", SpaceBubbleStore.state.value.activeBubble?.translatedText)
+        assertEquals(fakeClock, SpaceBubbleStore.state.value.activeBubble?.shownOnBubbleAtMs)
+
+        // 150ms after Sentence 2 first appeared on screen (even though 1120ms elapsed since s2 finished in background!),
+        // Sentence 2 MUST still have > 1200ms of on-screen reading hold remaining so s3 cannot flash-overwrite it!
+        fakeClock += 150L // t = 11_620
+        assertTrue(
+            "Expected >= 1200ms remaining on-screen hold for Sentence 2, got ${SpaceBubbleStore.remainingHoldMsForPending()}",
+            SpaceBubbleStore.remainingHoldMsForPending() >= 1_200L,
+        )
+        assertFalse(SpaceBubbleStore.promotePendingBubbleIfReady())
+        assertEquals("背面配备了三摄系统。", SpaceBubbleStore.state.value.activeBubble?.translatedText)
+
+        // Once Sentence 2 completes its full 1450ms on-screen window, Sentence 3 promotes cleanly
+        fakeClock += 1_350L
+        assertTrue(SpaceBubbleStore.promotePendingBubbleIfReady())
+        assertEquals("今天已在美国开售。", SpaceBubbleStore.state.value.activeBubble?.translatedText)
+
+        // 3. Japanese pure-Kanji 4-char nouns ("東京大学", "会議室", "電話番号") are preserved as Japanese, while Mandarin is filtered
+        assertFalse(
+            shouldFilterOwnVoiceForLockedDirection("東京大学", ForeignLanguage.JAPANESE, TranslationDirection.FOREIGN_TO_ZH)
+        )
+        assertFalse(
+            shouldFilterOwnVoiceForLockedDirection("会議室", ForeignLanguage.JAPANESE, TranslationDirection.FOREIGN_TO_ZH)
+        )
+        assertEquals("ja", com.psp.spacebubble.state.detectUtteranceLangCode("東京大学", "ja"))
+        assertTrue(
+            shouldFilterOwnVoiceForLockedDirection("我今天去开会", ForeignLanguage.JAPANESE, TranslationDirection.FOREIGN_TO_ZH)
+        )
+
+        // 4. Async trial-key merge never clobbers a concurrent user language or direction change
+        SpaceBubbleStore.selectForeignLanguage(ForeignLanguage.JAPANESE)
+        SpaceBubbleStore.selectTranslationDirection(TranslationDirection.AUTO)
+        val staleSnapshotFetched = ApiSettings(
+            deepSeekApiKey = "ds_test_ok",
+            doubaoApiKey = "db_test_ok",
+            foreignLanguage = ForeignLanguage.ENGLISH,
+            translationDirection = TranslationDirection.FOREIGN_TO_ZH,
+        )
+        val merged = SpaceBubbleStore.mergeTrialKeysPreservingUserChoices(staleSnapshotFetched)
+        assertEquals("ds_test_ok", merged.deepSeekApiKey)
+        assertEquals("db_test_ok", merged.doubaoApiKey)
+        assertEquals(ForeignLanguage.JAPANESE, SpaceBubbleStore.state.value.apiSettings.foreignLanguage)
+        assertEquals(TranslationDirection.AUTO, SpaceBubbleStore.state.value.apiSettings.translationDirection)
+    }
+
+    @Test
+    fun threeHardBugFixes_midTurnContinuation_overlapIsolation_and_postStreamTailHold() {
+        // 1. LiveSentenceSlicer: early mid-sentence flush never drops continued speech on the same turnId,
+        //    and repeated flushes of unchanged text never duplicate!
+        val slicer = LiveSentenceSlicer()
+        val firstHalf = slicer.flushRemainder(1L, "I tested this phone", 1_000L)
+        assertEquals("I tested this phone", firstHalf)
+        assertEquals("", slicer.flushRemainder(1L, "I tested this phone", 1_100L))
+
+        val stepCont = slicer.onPartialTranscript(
+            turnId = 1L,
+            rawTranscript = "I tested this phone and the camera blew me away",
+            nowMs = 1_500L,
+        )
+        assertEquals("and the camera blew me away", stepCont.activePreview)
+        val secondHalf = slicer.flushRemainder(
+            turnId = 1L,
+            rawTranscript = "I tested this phone and the camera blew me away.",
+            nowMs = 1_800L,
+        )
+        assertEquals("and the camera blew me away.", secondHalf)
+        assertEquals("", slicer.flushRemainder(1L, "I tested this phone and the camera blew me away.", 1_900L))
+
+        // 2. DoubaoSeedRealtimeClient: overlapping item_B starting before item_A's response.created
+        //    settles item_A via questionId without prematurely finalizing item_B, and same-item continuation re-dispatches!
+        DoubaoSeedRealtimeClient.resetForTests()
+        var wsClock = 30_000L
+        DoubaoSeedRealtimeClient.clockMs = { wsClock }
+        DoubaoSeedRealtimeClient.markSessionReadyForTest(true)
+        DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(true)
+        DoubaoSeedRealtimeClient.setLiveMicActive(true)
+
+        val finalizedEvents = mutableListOf<Pair<Long, String>>()
+        DoubaoSeedRealtimeClient.setLiveListener(object : DoubaoLiveStreamListener {
+            override fun onConnectionState(connected: Boolean, detail: String) {}
+            override fun onTurnStarted(turnId: Long, itemId: String) {}
+            override fun onLiveTranscript(turnId: Long, itemId: String, transcript: String, detectedLang: String) {}
+            override fun onLiveAsrFinalized(
+                turnId: Long,
+                transcript: String,
+                detectedLang: String,
+                tailLatencyMs: Long,
+                warm: Boolean,
+            ) {
+                finalizedEvents.add(turnId to transcript)
+            }
+        })
+
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "conversation.item.input_audio_transcription.started", itemId = "item_A")
+        DoubaoSeedRealtimeClient.handleParsedEvent(
+            null,
+            "conversation.item.input_audio_transcription.completed",
+            itemId = "item_A",
+            transcript = "First sentence completed.",
+        )
+        // Speaker immediately starts item_B BEFORE item_A's response.created arrives
+        wsClock += 40L
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "conversation.item.input_audio_transcription.started", itemId = "item_B")
+        DoubaoSeedRealtimeClient.handleParsedEvent(
+            null,
+            "conversation.item.input_audio_transcription.delta",
+            itemId = "item_B",
+            delta = "Second sentence still",
+        )
+        // Late response.created for item_A must finalize turn 1 (item_A), NOT turn 2 (item_B)!
+        wsClock += 20L
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.created", questionId = "item_A")
+        assertEquals(listOf(1L to "First sentence completed."), finalizedEvents)
+
+        // Now item_B finishes speaking and gets finalized intact!
+        wsClock += 300L
+        DoubaoSeedRealtimeClient.handleParsedEvent(
+            null,
+            "conversation.item.input_audio_transcription.completed",
+            itemId = "item_B",
+            transcript = "Second sentence still keeps all its words.",
+        )
+        DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.created", questionId = "item_B")
+        assertEquals(2, finalizedEvents.size)
+        assertEquals(2L to "Second sentence still keeps all its words.", finalizedEvents[1])
+
+        // 3. SpaceBubbleStore: slow-streaming long sentence is never yanked mid-stream and keeps full
+        //    post-completion tail readability hold after its final word lands!
+        SpaceBubbleStore.resetForTests()
+        var uiClock = 20_000L
+        SpaceBubbleStore.clockMs = { uiClock }
+
+        val longId = SpaceBubbleStore.pushBubble(
+            speaker = SpeakerId.ALEX_EN,
+            originalText = "With a tiny bit of tuning, this could be the best smartphone camera system.",
+            translatedText = "翻译中…",
+            engineLabel = "DeepSeek",
+            latencyMs = 80L,
+            isStreaming = true,
+        )
+        // First streaming token lands at t = 20_200
+        uiClock = 20_200L
+        SpaceBubbleStore.updateBubbleTranslation(
+            id = longId,
+            translatedText = "稍加调校，",
+            latencyMs = 280L,
+            engineLabel = "DeepSeek",
+            isStreaming = true,
+        )
+        // Two fast subsequent slices already complete in background at t = 20_700 & t = 21_000 (backlog = 2)
+        uiClock = 20_700L
+        SpaceBubbleStore.pushBubble(
+            speaker = SpeakerId.ALEX_EN,
+            originalText = "That is crazy to say.",
+            translatedText = "说这话真的很疯狂。",
+            engineLabel = "DeepSeek",
+            latencyMs = 220L,
+            isStreaming = false,
+        )
+        uiClock = 21_000L
+        SpaceBubbleStore.pushBubble(
+            speaker = SpeakerId.ALEX_EN,
+            originalText = "Available in the US.",
+            translatedText = "而且这在美国有售。",
+            engineLabel = "DeepSeek",
+            latencyMs = 210L,
+            isStreaming = false,
+        )
+
+        // At t = 21_500 (1300ms > 1150ms after first token, while Sentence 1 is STILL streaming), must NOT yank mid-stream!
+        uiClock = 21_500L
+        assertFalse(SpaceBubbleStore.promotePendingBubbleIfReady())
+        assertEquals("稍加调校，", SpaceBubbleStore.state.value.activeBubble?.translatedText)
+
+        // Sentence 1 finishes streaming its final words at t = 21_700
+        uiClock = 21_700L
+        SpaceBubbleStore.updateBubbleTranslation(
+            id = longId,
+            translatedText = "稍加调校，它简直可能是今年最好的手机相机系统。",
+            latencyMs = 1500L,
+            engineLabel = "DeepSeek",
+            isStreaming = false,
+        )
+        // 100ms after final words land (t = 21_800), ending must NOT vanish in 0ms!
+        uiClock = 21_800L
+        assertTrue(SpaceBubbleStore.remainingHoldMsForPending() >= 650L)
+        assertFalse(SpaceBubbleStore.promotePendingBubbleIfReady())
+        assertEquals("稍加调校，它简直可能是今年最好的手机相机系统。", SpaceBubbleStore.state.value.activeBubble?.translatedText)
+
+        // After POST_STREAM_BACKLOG_HOLD_MS (800ms) post-completion tail hold elapses, Sentence 2 promotes in FIFO order!
+        uiClock = 21_700L + SpaceBubbleStore.POST_STREAM_BACKLOG_HOLD_MS + 20L
+        assertTrue(SpaceBubbleStore.promotePendingBubbleIfReady())
+        assertEquals("说这话真的很疯狂。", SpaceBubbleStore.state.value.activeBubble?.translatedText)
+
+        // 4. SAMI 52000033 AudioServerNoAudioInputTooLongError resets sessionReady immediately without
+        //    triggering a 25s unreachable cooldown penalty so next spoken word reconnects cleanly!
+        DoubaoSeedRealtimeClient.resetForTests()
+        DoubaoSeedRealtimeClient.clockMs = { wsClock }
+        DoubaoSeedRealtimeClient.markSessionReadyForTest(true)
+        DoubaoSeedRealtimeClient.setLiveMicActive(true)
+        DoubaoSeedRealtimeClient.handleParsedEvent(
+            ws = null,
+            type = "error",
+            errorCode = "55000000",
+            errorMsg = "sami error: codes=52000033, desc=AudioServerNoAudioInputTooLongError",
+        )
+        assertFalse(DoubaoSeedRealtimeClient.isConnected())
+        assertFalse(DoubaoSeedRealtimeClient.isRecentlyUnreachable())
     }
 }

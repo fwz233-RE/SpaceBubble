@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,6 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -40,11 +42,16 @@ import com.pico.spatial.ui.design.ButtonChip
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.ChipsDefaults
 import com.pico.spatial.ui.design.PicoTheme
+import com.pico.spatial.ui.design.SegmentControl
+import com.pico.spatial.ui.design.SegmentControlDefaults
+import com.pico.spatial.ui.design.SegmentItem
 import com.pico.spatial.ui.design.Switch
 import com.pico.spatial.ui.design.SwitchDefaults
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
 import com.pico.spatial.ui.design.TextFieldDefaults
+import com.pico.spatial.ui.design.itemContentPadding
+import com.pico.spatial.ui.design.textStyle
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.psp.spacebubble.spatial.SpatialPermissionHelper
 import com.psp.spacebubble.state.ApiConfigStore
@@ -77,8 +84,10 @@ fun TranscriptConsoleWindow() {
     val scope = rememberCoroutineScope()
     var isFetchingTrial by remember { mutableStateOf(false) }
     var trialFeedback by remember { mutableStateOf("") }
+    var showCustomKeyInputs by remember { mutableStateOf(false) }
     val tokens = GoogleSpatialTheme.forSpeaker(state.activeSpeaker)
     val pillShape = RoundedCornerShape(999.dp)
+    val segmentSpec = SegmentControlDefaults.Small
     val activeLang = state.apiSettings.foreignLanguage
     val activeDir = state.apiSettings.translationDirection
 
@@ -93,18 +102,18 @@ fun TranscriptConsoleWindow() {
         modifier = Modifier
             .fillMaxSize()
             .background(tokens.glassSurface)
-            .padding(26.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+            .padding(22.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // Top App Bar
+        // Top App Bar (includes direct Mic Toggle & Engine Switcher so Console Window is 100% self-contained)
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(38.dp)
                     .clip(CircleShape)
                     .background(tokens.primaryContainer),
                 contentAlignment = Alignment.Center,
@@ -122,18 +131,66 @@ fun TranscriptConsoleWindow() {
             ) {
                 Text(
                     text = "SpaceBubble 控制台",
-                    style = PicoTheme.typography.headlineSmall.copy(fontSize = 23.sp),
+                    style = PicoTheme.typography.headlineSmall.copy(fontSize = 21.sp),
                     fontWeight = FontWeight.Bold,
                     color = tokens.onSurface,
                 )
                 Text(
                     text = state.statusBanner,
-                    style = PicoTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                    style = PicoTheme.typography.bodySmall.copy(fontSize = 12.sp),
                     color = tokens.onSurfaceMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+
+            // Direct Engine Switcher inside Console Window
+            SegmentControl(
+                modifier = Modifier
+                    .width(264.dp)
+                    .height(segmentSpec.height),
+                cornerRadius = 999.dp,
+                backgroundColor = tokens.surfaceContainerLow,
+            ) {
+                listOf(
+                    TranslationEngine.OFFLINE_EDGE to "端侧",
+                    TranslationEngine.DEEPSEEK_CLOUD to "DeepSeek",
+                    TranslationEngine.DOUBAO_CLOUD to "豆包",
+                ).forEach { (engine, label) ->
+                    SegmentItem(
+                        selected = state.engine == engine,
+                        onClick = {
+                            SpaceBubbleStore.selectEngine(engine)
+                            ApiConfigStore.saveSelectedEngine(context, engine)
+                        },
+                        title = { Text(label) },
+                        contentPadding = segmentSpec.itemContentPadding(),
+                        textStyle = segmentSpec.textStyle(),
+                        colors = SegmentControlDefaults.colors(
+                            itemContentColor = tokens.onSurfaceVariant,
+                            selectedItemBackgroundColor = tokens.surfaceContainerHigh,
+                            selectedItemContentColor = tokens.onSurface,
+                        ),
+                    )
+                }
+            }
+
+            // Direct Live Mic Toggle inside Console Window
+            Button(
+                onClick = { SpaceBubbleStore.requestMicToggle() },
+                size = ButtonDefaults.Small,
+                shape = pillShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (state.isListeningMic) tokens.recordingContainer else tokens.primary,
+                    contentColor = if (state.isListeningMic) tokens.onRecordingContainer else tokens.onPrimary,
+                ),
+            ) {
+                Text(
+                    text = if (state.isListeningMic) "停止同传" else "实时同传",
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
             if (state.isBubbleDismissed && (state.isListeningMic || state.activeBubble != null)) {
                 Button(
                     onClick = { SpaceBubbleStore.restoreBubble() },
@@ -165,7 +222,7 @@ fun TranscriptConsoleWindow() {
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // LEFT PANE: Multilingual Conversation Stream
             Column(
@@ -240,20 +297,20 @@ fun TranscriptConsoleWindow() {
             // RIGHT PANE: Language & Direction + Cloud/Edge Models + 3D Tracking
             Column(
                 modifier = Modifier
-                    .width(368.dp)
+                    .width(396.dp)
                     .fillMaxHeight()
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 // Card 0: Target Foreign Language & Forward/Reverse Direction Selector
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(26.dp))
+                        .clip(RoundedCornerShape(22.dp))
                         .background(tokens.surfaceContainerLow)
-                        .border(1.dp, tokens.glassRim, RoundedCornerShape(26.dp))
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .border(1.dp, tokens.glassRim, RoundedCornerShape(22.dp))
+                        .padding(13.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -262,7 +319,7 @@ fun TranscriptConsoleWindow() {
                     ) {
                         Text(
                             text = "同传语种与正反向",
-                            style = PicoTheme.typography.titleSmall.copy(fontSize = 16.sp),
+                            style = PicoTheme.typography.titleSmall.copy(fontSize = 15.sp),
                             fontWeight = FontWeight.SemiBold,
                             color = tokens.onSurface,
                         )
@@ -273,18 +330,13 @@ fun TranscriptConsoleWindow() {
                         )
                     }
 
-                    Text(
-                        text = "目标外语（与简体中文互译）",
-                        style = PicoTheme.typography.labelSmall,
-                        color = tokens.onSurfaceVariant,
-                    )
                     val allLangs = ForeignLanguage.entries
                     listOf(allLangs.subList(0, 3), allLangs.subList(3, 6)).forEach { rowLangs ->
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             rowLangs.forEach { lang ->
                                 val selected = activeLang == lang
                                 ButtonChip(
-                                    label = { Text("${lang.zhName} ${lang.badgeCode}") },
+                                    label = { Text("${lang.zhName} ${lang.badgeCode}", maxLines = 1) },
                                     onClick = {
                                         SpaceBubbleStore.selectForeignLanguage(lang)
                                         ApiConfigStore.save(
@@ -301,16 +353,17 @@ fun TranscriptConsoleWindow() {
                         }
                     }
 
-                    Text(
-                        text = "翻译方向（自动识别双向 / 手动锁定单向防串音）",
-                        style = PicoTheme.typography.labelSmall,
-                        color = tokens.onSurfaceVariant,
-                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TranslationDirection.entries.forEach { dir ->
                             val selected = activeDir == dir
                             ButtonChip(
-                                label = { Text(dir.chipLabel(activeLang)) },
+                                label = {
+                                    Text(
+                                        text = dir.dockLabel(activeLang),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                                 onClick = {
                                     SpaceBubbleStore.selectTranslationDirection(dir)
                                     ApiConfigStore.save(
@@ -331,22 +384,38 @@ fun TranscriptConsoleWindow() {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(26.dp))
+                        .clip(RoundedCornerShape(22.dp))
                         .background(tokens.surfaceContainerLow)
-                        .border(1.dp, tokens.glassRim, RoundedCornerShape(26.dp))
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .border(1.dp, tokens.glassRim, RoundedCornerShape(22.dp))
+                        .padding(13.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = "端云模型与 ASR 配置",
-                        style = PicoTheme.typography.titleSmall.copy(fontSize = 16.sp),
-                        fontWeight = FontWeight.SemiBold,
-                        color = tokens.onSurface,
-                    )
-
                     val dsReady = state.apiSettings.deepSeekApiKey.isNotBlank()
                     val dbReady = state.apiSettings.doubaoApiKey.isNotBlank()
                     val bothTrialReady = dsReady && dbReady
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "端云模型与 ASR 配置",
+                            style = PicoTheme.typography.titleSmall.copy(fontSize = 15.sp),
+                            fontWeight = FontWeight.SemiBold,
+                            color = tokens.onSurface,
+                        )
+                        if (bothTrialReady) {
+                            ButtonChip(
+                                label = { Text(if (showCustomKeyInputs) "收起自定义Key" else "自定义Key", maxLines = 1) },
+                                onClick = { showCustomKeyInputs = !showCustomKeyInputs },
+                                colors = ChipsDefaults.chipColors(
+                                    backgroundColor = tokens.surfaceContainer,
+                                    contentColor = tokens.onSurfaceVariant,
+                                ),
+                            )
+                        }
+                    }
 
                     // One-tap Contest Evaluation API Key Auto-Fill Banner
                     Column(
@@ -382,7 +451,8 @@ fun TranscriptConsoleWindow() {
                                             isFetchingTrial = false
                                             res.onSuccess { filled ->
                                                 DoubaoSeedRealtimeClient.clearUnreachableCooldown()
-                                                SpaceBubbleStore.updateApiSettings { filled.settings }
+                                                val merged = SpaceBubbleStore.mergeTrialKeysPreservingUserChoices(filled.settings)
+                                                ApiConfigStore.save(context, merged)
                                                 if (SpaceBubbleStore.state.value.engine == TranslationEngine.OFFLINE_EDGE) {
                                                     SpaceBubbleStore.selectEngine(TranslationEngine.DOUBAO_CLOUD)
                                                     ApiConfigStore.saveSelectedEngine(context, TranslationEngine.DOUBAO_CLOUD)
@@ -429,52 +499,50 @@ fun TranscriptConsoleWindow() {
                             color = tokens.onSurfaceVariant,
                         )
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "DeepSeek (${state.apiSettings.deepSeekModel} 无思考) · ${if (dsReady) "已就绪" else "未配置"}",
-                            style = PicoTheme.typography.labelSmall,
-                            color = if (dsReady) tokens.primary else tokens.onSurfaceMuted,
-                        )
-                        TextField(
-                            value = state.apiSettings.deepSeekApiKey,
-                            onValueChange = { key ->
-                                val updated = state.apiSettings.copy(deepSeekApiKey = key)
-                                SpaceBubbleStore.updateApiSettings { updated }
-                                ApiConfigStore.save(context, updated)
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            visualTransformation = PasswordVisualTransformation(),
-                            placeholder = { Text("输入 DeepSeek Key") },
-                            colors = TextFieldDefaults.textFieldColors(
-                                backgroundColor = tokens.surfaceContainer,
-                                focusedColor = tokens.surfaceContainerHigh,
-                                textColor = tokens.onSurface,
-                                placeholderColor = tokens.onSurfaceMuted,
-                            ),
-                        )
+                    if (!bothTrialReady || showCustomKeyInputs) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "DeepSeek (${state.apiSettings.deepSeekModel} 无思考) · ${if (dsReady) "已就绪" else "未配置"}",
+                                style = PicoTheme.typography.labelSmall,
+                                color = if (dsReady) tokens.primary else tokens.onSurfaceMuted,
+                            )
+                            TextField(
+                                value = state.apiSettings.deepSeekApiKey,
+                                onValueChange = { key ->
+                                    val updated = state.apiSettings.copy(deepSeekApiKey = key)
+                                    SpaceBubbleStore.updateApiSettings { updated }
+                                    ApiConfigStore.save(context, updated)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                visualTransformation = PasswordVisualTransformation(),
+                                placeholder = { Text("输入 DeepSeek Key") },
+                                colors = TextFieldDefaults.textFieldColors(
+                                    backgroundColor = tokens.surfaceContainer,
+                                    focusedColor = tokens.surfaceContainerHigh,
+                                    textColor = tokens.onSurface,
+                                    placeholderColor = tokens.onSurfaceMuted,
+                                ),
+                            )
+                        }
                     }
 
                     // DeepSeek ASR Source Toggle (Cloud Streaming ASR vs Built-in Local Zipformer Small)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         val activeAsr = state.apiSettings.deepSeekAsrSource
-                        val asrHint = when (activeAsr) {
-                            DeepSeekAsrSource.CLOUD_STREAMING ->
-                                if (dbReady) "豆包多语种云端流式 ASR → DeepSeek" else "未填豆包 Key，自动回退内置 Zipformer"
-                            DeepSeekAsrSource.LOCAL_ZIPFORMER ->
-                                "内置 Zipformer Small (仅中/英语音) → DeepSeek"
-                        }
                         Text(
-                            text = "DeepSeek ASR 来源 · $asrHint",
+                            text = "识别语音源",
                             style = PicoTheme.typography.labelSmall,
                             color = tokens.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             DeepSeekAsrSource.entries.forEach { source ->
                                 val selected = activeAsr == source
                                 ButtonChip(
-                                    label = { Text(source.shortLabel) },
+                                    label = { Text(source.shortLabel, maxLines = 1) },
                                     onClick = {
                                         SpaceBubbleStore.selectDeepSeekAsrSource(source)
                                         ApiConfigStore.save(
@@ -491,30 +559,32 @@ fun TranscriptConsoleWindow() {
                         }
                     }
 
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "豆包 (${state.apiSettings.doubaoModel}) · ${if (dbReady) "已就绪" else "未配置"}",
-                            style = PicoTheme.typography.labelSmall,
-                            color = if (dbReady) tokens.primary else tokens.onSurfaceMuted,
-                        )
-                        TextField(
-                            value = state.apiSettings.doubaoApiKey,
-                            onValueChange = { key ->
-                                DoubaoSeedRealtimeClient.clearUnreachableCooldown()
-                                val updated = state.apiSettings.copy(doubaoApiKey = key)
-                                SpaceBubbleStore.updateApiSettings { updated }
-                                ApiConfigStore.save(context, updated)
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            visualTransformation = PasswordVisualTransformation(),
-                            placeholder = { Text("输入豆包 Key（同步支持多语种云端流式 ASR）") },
-                            colors = TextFieldDefaults.textFieldColors(
-                                backgroundColor = tokens.surfaceContainer,
-                                focusedColor = tokens.surfaceContainerHigh,
-                                textColor = tokens.onSurface,
-                                placeholderColor = tokens.onSurfaceMuted,
-                            ),
-                        )
+                    if (!bothTrialReady || showCustomKeyInputs) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "豆包 (${state.apiSettings.doubaoModel}) · ${if (dbReady) "已就绪" else "未配置"}",
+                                style = PicoTheme.typography.labelSmall,
+                                color = if (dbReady) tokens.primary else tokens.onSurfaceMuted,
+                            )
+                            TextField(
+                                value = state.apiSettings.doubaoApiKey,
+                                onValueChange = { key ->
+                                    DoubaoSeedRealtimeClient.clearUnreachableCooldown()
+                                    val updated = state.apiSettings.copy(doubaoApiKey = key)
+                                    SpaceBubbleStore.updateApiSettings { updated }
+                                    ApiConfigStore.save(context, updated)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                visualTransformation = PasswordVisualTransformation(),
+                                placeholder = { Text("输入豆包 Key（同步支持多语种云端流式 ASR）") },
+                                colors = TextFieldDefaults.textFieldColors(
+                                    backgroundColor = tokens.surfaceContainer,
+                                    focusedColor = tokens.surfaceContainerHigh,
+                                    textColor = tokens.onSurface,
+                                    placeholderColor = tokens.onSurfaceMuted,
+                                ),
+                            )
+                        }
                     }
 
                     // Dual-tier On-Device Offline Neural Translation (llama.cpp GGUF: 0.5B Fast vs Bilibili Index-2B)
@@ -578,11 +648,11 @@ fun TranscriptConsoleWindow() {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(26.dp))
+                        .clip(RoundedCornerShape(22.dp))
                         .background(tokens.surfaceContainerLow)
-                        .border(1.dp, tokens.glassRim, RoundedCornerShape(26.dp))
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .border(1.dp, tokens.glassRim, RoundedCornerShape(22.dp))
+                        .padding(13.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
@@ -641,7 +711,7 @@ fun TranscriptConsoleWindow() {
                             DepthPreset.entries.forEach { preset ->
                                 val selected = state.depthPreset == preset
                                 ButtonChip(
-                                    label = { Text(preset.label) },
+                                    label = { Text(preset.label, maxLines = 1) },
                                     onClick = { SpaceBubbleStore.selectDepthPreset(preset) },
                                     colors = ChipsDefaults.chipColors(
                                         backgroundColor = if (selected) tokens.primaryContainer else tokens.surfaceContainer,
@@ -649,28 +719,32 @@ fun TranscriptConsoleWindow() {
                                     ),
                                 )
                             }
-                            if (!state.isEmulator) {
-                                ButtonChip(
-                                    label = { Text("重置到眼前") },
-                                    onClick = { SpaceBubbleStore.requestWorldAnchorReset() },
-                                    colors = ChipsDefaults.chipColors(
-                                        backgroundColor = tokens.secondaryContainer,
-                                        contentColor = tokens.onSecondaryContainer,
-                                    ),
-                                )
-                            }
-                            if (!state.cameraPermissionGranted || !state.spatialDataPermissionGranted) {
-                                ButtonChip(
-                                    label = { Text("授权视觉") },
-                                    onClick = {
-                                        SpatialPermissionHelper.requestMissingPermissions(context, includeAudio = true)
-                                        SpaceBubbleStore.requestTrackerRetry()
-                                    },
-                                    colors = ChipsDefaults.chipColors(
-                                        backgroundColor = tokens.surfaceContainerHigh,
-                                        contentColor = tokens.primary,
-                                    ),
-                                )
+                        }
+                        if (!state.isEmulator || !state.cameraPermissionGranted || !state.spatialDataPermissionGranted) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (!state.isEmulator) {
+                                    ButtonChip(
+                                        label = { Text("重置到眼前", maxLines = 1) },
+                                        onClick = { SpaceBubbleStore.requestWorldAnchorReset() },
+                                        colors = ChipsDefaults.chipColors(
+                                            backgroundColor = tokens.secondaryContainer,
+                                            contentColor = tokens.onSecondaryContainer,
+                                        ),
+                                    )
+                                }
+                                if (!state.cameraPermissionGranted || !state.spatialDataPermissionGranted) {
+                                    ButtonChip(
+                                        label = { Text("授权视觉", maxLines = 1) },
+                                        onClick = {
+                                            SpatialPermissionHelper.requestMissingPermissions(context, includeAudio = true)
+                                            SpaceBubbleStore.requestTrackerRetry()
+                                        },
+                                        colors = ChipsDefaults.chipColors(
+                                            backgroundColor = tokens.surfaceContainerHigh,
+                                            contentColor = tokens.primary,
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }
@@ -722,7 +796,7 @@ private fun M3TranscriptMessageCard(item: BubbleMessage) {
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -730,11 +804,16 @@ private fun M3TranscriptMessageCard(item: BubbleMessage) {
                 style = PicoTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = cardTokens.primary,
+                maxLines = 1,
             )
             Text(
-                text = "${item.latencyMs}ms · ${item.timestamp}",
+                text = "${item.engineLabel} · ${item.latencyMs}ms · ${item.timestamp}",
+                modifier = Modifier.weight(1f),
                 style = PicoTheme.typography.labelSmall,
                 color = cardTokens.onSurfaceMuted,
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         Text(

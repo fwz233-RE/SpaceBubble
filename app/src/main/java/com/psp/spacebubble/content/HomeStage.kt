@@ -64,7 +64,9 @@ import com.psp.spacebubble.state.isWrongTargetLanguageOutput
 import com.psp.spacebubble.state.resolveTurnDirection
 import com.psp.spacebubble.state.shouldFilterOwnVoiceForLockedDirection
 import com.psp.spacebubble.translation.DoubaoLiveStreamListener
+import com.psp.spacebubble.translation.DoubaoOutputGuard
 import com.psp.spacebubble.translation.DoubaoSeedRealtimeClient
+import com.psp.spacebubble.translation.LiveSentenceSlicer
 import com.psp.spacebubble.translation.LocalLlamaTranslator
 import com.psp.spacebubble.translation.TranslationRouter
 import java.util.concurrent.ConcurrentHashMap
@@ -74,6 +76,8 @@ import com.psp.spacebubble.ui.ControlDockPanel
 import com.psp.spacebubble.ui.SpeakerBubblePanel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -104,8 +108,11 @@ private class SpaceBubbleSceneOwner {
     var bubblePanelEntity: Entity? = null
     var dockPanelEntity: Entity? = null
     var ringUnlitMat: UnlitMaterial? = null
+    private var appliedEnSpeaker: Boolean? = null
 
     fun setSpeakerAccent(isEnSpeaker: Boolean) {
+        if (appliedEnSpeaker == isEnSpeaker) return
+        appliedEnSpeaker = isEnSpeaker
         // Switch realistic 3D human speaker avatar (Alex male EN vs Lin female ZH)
         alexAvatarEntity?.enabled = isEnSpeaker
         linAvatarEntity?.enabled = !isEnSpeaker
@@ -129,6 +136,7 @@ private class SpaceBubbleSceneOwner {
         bubblePanelEntity = null
         dockPanelEntity = null
         ringUnlitMat = null
+        appliedEnSpeaker = null
     }
 }
 
@@ -138,6 +146,7 @@ fun HomeStage() {
     val lifecycleOwner = LocalLifecycleOwner.current
     val navigator = LocalSpatialNavigator.current
     val scope = rememberCoroutineScope()
+    val translationScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
     val state by SpaceBubbleStore.state.collectAsState()
     val owner = remember { SpaceBubbleSceneOwner() }
     val motionSimulator = remember { SpeakerMotionSimulator() }
@@ -175,10 +184,11 @@ fun HomeStage() {
             SpaceBubbleStore.updateStatusBanner("正在为 PICO 设备自动配置云端测试密钥…")
             val res = ApiConfigStore.fetchContestTrialConfig(context, latest)
             res.getOrNull()?.let { filled ->
-                SpaceBubbleStore.updateApiSettings { filled.settings }
+                val merged = SpaceBubbleStore.mergeTrialKeysPreservingUserChoices(filled.settings)
+                ApiConfigStore.save(context, merged)
                 SpaceBubbleStore.updateStatusBanner(filled.bannerMessage)
-                filled.settings
-            } ?: latest
+                merged
+            } ?: SpaceBubbleStore.state.value.apiSettings
         }
     }
 
@@ -229,45 +239,68 @@ fun HomeStage() {
                 unhideIfDismissed = true,
             )
         }
-        scope.launch {
-            val latestSettings = ensureCloudTrialKeysIfMissing(snap.engine)
-            val outcome = TranslationRouter.translate(
-                text = asr.text,
-                sourceLang = asr.detectedLang,
-                engine = snap.engine,
-                settings = latestSettings,
-                onStreamDelta = { partial, ttftMs ->
-                    SpaceBubbleStore.updateBubbleTranslation(
-                        id = msgId,
-                        translatedText = partial,
-                        latencyMs = asr.asrLatencyMs + ttftMs,
-                        engineLabel = "${snap.engine.shortLabel} · $sourceTag",
-                        isStreaming = true,
-                    )
-                },
-            )
-            val totalMs = asr.asrLatencyMs + outcome.totalLatencyMs
-            Log.i(
-                TAG,
-                "E2E_RESULT speaker=${speaker.displayName} lang=${asr.detectedLang} " +
-                    "cloudAsr=${asr.usedCloudStreamingAsr} realAsr=${asr.usedRealSenseVoice} zipformerStream=${asr.usedStreamingZipformer} " +
-                    "asrMs=${asr.asrLatencyMs} asrCpuTotalMs=${asr.totalDecodeMs} " +
-                    "transTtftMs=${outcome.ttftMs} transTotalMs=${outcome.totalLatencyMs} " +
-                    "totalMs=$totalMs orig=\"${asr.text}\" trans=\"${outcome.translatedText}\""
-            )
-            val displayLatency = if (snap.engine == TranslationEngine.DEEPSEEK_CLOUD) {
-                asr.asrLatencyMs + outcome.ttftMs
-            } else {
-                totalMs
+        translationScope.launch {
+            try {
+                val latestSettings = ensureCloudTrialKeysIfMissing(snap.engine)
+                val outcome = TranslationRouter.translate(
+                    text = asr.text,
+                    sourceLang = asr.detectedLang,
+                    engine = snap.engine,
+                    settings = latestSettings,
+                    onStreamDelta = { partial, ttftMs ->
+                        SpaceBubbleStore.updateBubbleTranslation(
+                            id = msgId,
+                            translatedText = partial,
+                            latencyMs = asr.asrLatencyMs + ttftMs,
+                            engineLabel = "${snap.engine.shortLabel} · $sourceTag",
+                            isStreaming = true,
+                        )
+                    },
+                )
+                val totalMs = asr.asrLatencyMs + outcome.totalLatencyMs
+                Log.i(
+                    TAG,
+                    "E2E_RESULT speaker=${speaker.displayName} lang=${asr.detectedLang} " +
+                        "cloudAsr=${asr.usedCloudStreamingAsr} realAsr=${asr.usedRealSenseVoice} zipformerStream=${asr.usedStreamingZipformer} " +
+                        "asrMs=${asr.asrLatencyMs} asrCpuTotalMs=${asr.totalDecodeMs} " +
+                        "transTtftMs=${outcome.ttftMs} transTotalMs=${outcome.totalLatencyMs} " +
+                        "totalMs=$totalMs orig=\"${asr.text}\" trans=\"${outcome.translatedText}\""
+                )
+                val displayLatency = if (snap.engine == TranslationEngine.DEEPSEEK_CLOUD) {
+                    asr.asrLatencyMs + outcome.ttftMs
+                } else {
+                    totalMs
+                }
+                val safeOut = outcome.translatedText.trim().ifEmpty { asr.text }
+                SpaceBubbleStore.updateBubbleTranslation(
+                    id = msgId,
+                    translatedText = safeOut,
+                    latencyMs = displayLatency,
+                    engineLabel = "${outcome.engineUsedLabel} · $sourceTag",
+                    isStreaming = false,
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Translation coroutine failed, guaranteeing bubble completion: ${e.message}")
+                SpaceBubbleStore.updateBubbleTranslation(
+                    id = msgId,
+                    translatedText = "【翻译重试】${asr.text}",
+                    latencyMs = asr.asrLatencyMs.coerceAtLeast(1L),
+                    engineLabel = "端侧保底 · $sourceTag",
+                    isStreaming = false,
+                )
             }
-            SpaceBubbleStore.updateBubbleTranslation(
-                id = msgId,
-                translatedText = outcome.translatedText,
-                latencyMs = displayLatency,
-                engineLabel = "${outcome.engineUsedLabel} · $sourceTag",
-                isStreaming = false,
-            )
         }
+    }
+
+    fun hasDirectStatelessNmt(settings: ApiSettings): Boolean {
+        val doubaoUrl = settings.doubaoBaseUrl.trim()
+        val hasHttpDoubao = settings.doubaoApiKey.isNotBlank() &&
+            doubaoUrl.isNotEmpty() &&
+            !doubaoUrl.startsWith("ws://", ignoreCase = true) &&
+            !doubaoUrl.startsWith("wss://", ignoreCase = true)
+        return settings.deepSeekApiKey.isNotBlank() ||
+            hasHttpDoubao ||
+            LocalLlamaTranslator.hasAnyInstalledModel()
     }
 
     suspend fun runDoubaoRealtimePcm(
@@ -276,14 +309,69 @@ fun HomeStage() {
         paceChunkDelayMs: Long = 0L,
     ): Boolean {
         val snap = SpaceBubbleStore.state.value
-        if (snap.engine != TranslationEngine.DOUBAO_CLOUD || snap.apiSettings.doubaoApiKey.isBlank()) {
+        val freshSettings = ensureCloudTrialKeysIfMissing(TranslationEngine.DOUBAO_CLOUD)
+        if (snap.engine != TranslationEngine.DOUBAO_CLOUD || freshSettings.doubaoApiKey.isBlank()) {
             return false
         }
         val initPlan = resolveTurnDirection(
             detectedLangCode = fallbackLangHint,
-            foreignLang = snap.apiSettings.foreignLanguage,
-            direction = snap.apiSettings.translationDirection,
+            foreignLang = freshSettings.foreignLanguage,
+            direction = freshSettings.translationDirection,
         )
+        // Primary anti-chat architecture: use Doubao Seed-Realtime's 100ms streaming ASR + response.cancel
+        // paired with stateless literal <speech> NMT so Doubao NEVER answers questions as a voice assistant!
+        if (hasDirectStatelessNmt(freshSettings)) {
+            val msgId = SpaceBubbleStore.pushBubble(
+                speaker = initPlan.speaker,
+                originalText = if (DoubaoSeedRealtimeClient.isConnected()) "豆包长连接实时听译中…" else "正在建立豆包长连接…",
+                translatedText = "同声传译中…",
+                engineLabel = "豆包实时同传",
+                latencyMs = 0L,
+                isStreaming = true,
+                roleLabel = initPlan.roleLabel,
+                directionLabel = initPlan.directionLabel,
+            )
+            val cloudAsr = DoubaoSeedRealtimeClient.streamCloudAsr(
+                pcm16kMonoBytes = pcmBytes,
+                settings = freshSettings,
+                fallbackLangHint = fallbackLangHint,
+                paceChunkDelayMs = if (paceChunkDelayMs > 0L) paceChunkDelayMs else 22L,
+                onTranscriptUpdate = { partial, lang ->
+                    val curCfg = SpaceBubbleStore.state.value.apiSettings
+                    val plan = resolveTurnDirection(lang, curCfg.foreignLanguage, curCfg.translationDirection)
+                    SpaceBubbleStore.updateBubbleTranslation(
+                        id = msgId,
+                        translatedText = "同声传译中…",
+                        latencyMs = 0L,
+                        engineLabel = "豆包实时同传 · 听译中",
+                        isStreaming = true,
+                        originalText = partial,
+                        speaker = plan.speaker,
+                        roleLabel = plan.roleLabel,
+                        directionLabel = plan.directionLabel,
+                        unhideIfDismissed = true,
+                    )
+                },
+            )
+            if (cloudAsr.success && cloudAsr.transcript.isNotBlank()) {
+                handleAsrAndTranslate(
+                    asr = AsrResult(
+                        text = cloudAsr.transcript,
+                        detectedLang = cloudAsr.detectedLang,
+                        asrLatencyMs = cloudAsr.tailLatencyMs,
+                        usedRealSenseVoice = false,
+                        usedStreamingZipformer = false,
+                        usedCloudStreamingAsr = true,
+                        totalDecodeMs = cloudAsr.tailLatencyMs,
+                    ),
+                    existingBubbleId = msgId,
+                )
+                return true
+            }
+            SpaceBubbleStore.discardOrphanedPlaceholders(listOf(msgId))
+            return false
+        }
+
         val msgId = SpaceBubbleStore.pushBubble(
             speaker = initPlan.speaker,
             originalText = if (DoubaoSeedRealtimeClient.isConnected()) "豆包长连接实时听译中…" else "正在建立豆包长连接…",
@@ -296,7 +384,7 @@ fun HomeStage() {
         )
         val outcome = DoubaoSeedRealtimeClient.streamAudioTranslate(
             pcm16kMonoBytes = pcmBytes,
-            settings = snap.apiSettings,
+            settings = freshSettings,
             fallbackLangHint = fallbackLangHint,
             paceChunkDelayMs = paceChunkDelayMs,
             onTranscriptUpdate = { tr, lang ->
@@ -316,31 +404,35 @@ fun HomeStage() {
                 )
             },
             onTranslationDelta = { partial, ttftMs ->
-                SpaceBubbleStore.updateBubbleTranslation(
-                    id = msgId,
-                    translatedText = partial,
-                    latencyMs = ttftMs,
-                    engineLabel = "豆包 Realtime · ${ttftMs}ms",
-                    isStreaming = true,
-                    unhideIfDismissed = true,
-                )
+                val cleaned = DoubaoOutputGuard.sanitizeTranslation(partial)
+                if (cleaned.isNotEmpty()) {
+                    SpaceBubbleStore.updateBubbleTranslation(
+                        id = msgId,
+                        translatedText = cleaned,
+                        latencyMs = ttftMs,
+                        engineLabel = "豆包 Realtime · ${ttftMs}ms",
+                        isStreaming = true,
+                        unhideIfDismissed = true,
+                    )
+                }
             },
         )
         if (outcome.success) {
+            val cleanedFinal = DoubaoOutputGuard.sanitizeTranslation(outcome.translatedText)
             val finalPlan = resolveTurnDirection(
                 detectedLangCode = outcome.detectedLang,
-                foreignLang = snap.apiSettings.foreignLanguage,
-                direction = snap.apiSettings.translationDirection,
+                foreignLang = freshSettings.foreignLanguage,
+                direction = freshSettings.translationDirection,
             )
             Log.i(
                 TAG,
                 "E2E_DOUBAO_PERSISTENT warm=${outcome.wasWarmConnection} role=${finalPlan.roleLabel} " +
                     "lang=${outcome.detectedLang} ttftMs=${outcome.ttftMs} totalMs=${outcome.totalLatencyMs} " +
-                    "orig=\"${outcome.transcript}\" trans=\"${outcome.translatedText}\""
+                    "orig=\"${outcome.transcript}\" trans=\"$cleanedFinal\""
             )
             SpaceBubbleStore.updateBubbleTranslation(
                 id = msgId,
-                translatedText = outcome.translatedText,
+                translatedText = cleanedFinal.ifEmpty { outcome.translatedText },
                 latencyMs = outcome.ttftMs,
                 engineLabel = outcome.engineUsedLabel,
                 isStreaming = false,
@@ -493,11 +585,97 @@ fun HomeStage() {
     }
 
     val liveTurnToBubbleId = remember { ConcurrentHashMap<Long, Long>() }
+    val liveTurnLatestTranscript = remember { ConcurrentHashMap<Long, Pair<String, String>>() }
+    val liveTurnSlicedCount = remember { ConcurrentHashMap<Long, Int>() }
+    val cloudSlicer = remember { LiveSentenceSlicer() }
+    val localActiveBubbleRef = remember { arrayOf<Long?>(null) }
+    val localActivePartialRef = remember { arrayOf<Pair<String, String>?>(null) }
     val filteredTurnIds = remember { ConcurrentHashMap.newKeySet<Long>() }
     val confirmedForeignTurnIds = remember { ConcurrentHashMap.newKeySet<Long>() }
     var activeMicRoute by remember { mutableStateOf(ActiveMicRoute.NONE) }
     var micRouteGeneration by remember { mutableIntStateOf(0) }
     var micPermRetryNonce by remember { mutableIntStateOf(0) }
+
+    /**
+     * Settles or cleans up any unfinished streaming ASR bubbles ("边说边识中…" / "实时同传中…")
+     * before switching engines, handling socket drops, advancing turns, or stopping the mic so
+     * recognized speech is translated instead of freezing as a zombie placeholder in history!
+     */
+    fun flushOrCleanupPendingLiveBubbles(
+        onlyBeforeTurnId: Long? = null,
+        translateUnfinishedSpeech: Boolean = true,
+    ) {
+        val now = SystemClock.elapsedRealtime()
+        val curCfg = SpaceBubbleStore.state.value.apiSettings
+        val orphanIds = mutableListOf<Long>()
+
+        val targetTurns = (liveTurnToBubbleId.keys + liveTurnLatestTranscript.keys).distinct()
+            .filter { tid -> onlyBeforeTurnId == null || tid < onlyBeforeTurnId }
+
+        for (tid in targetTurns) {
+            val bid = liveTurnToBubbleId.remove(tid)
+            val latestPair = liveTurnLatestTranscript.remove(tid)
+            liveTurnSlicedCount.remove(tid)
+            confirmedForeignTurnIds.remove(tid)
+            filteredTurnIds.remove(tid)
+            val remainder = cloudSlicer.flushRemainder(tid, latestPair?.first, now)
+            val lang = latestPair?.second ?: curCfg.foreignLanguage.code
+
+            if (
+                translateUnfinishedSpeech &&
+                remainder.isNotBlank() &&
+                hasEnoughSpeechForLivePreview(remainder) &&
+                !shouldFilterOwnVoiceForLockedDirection(remainder, curCfg.foreignLanguage, curCfg.translationDirection)
+            ) {
+                handleAsrAndTranslate(
+                    asr = AsrResult(
+                        text = remainder,
+                        detectedLang = lang,
+                        asrLatencyMs = 95L,
+                        usedRealSenseVoice = false,
+                        usedStreamingZipformer = false,
+                        usedCloudStreamingAsr = true,
+                        totalDecodeMs = 95L,
+                    ),
+                    existingBubbleId = bid,
+                )
+            } else if (bid != null) {
+                orphanIds.add(bid)
+            }
+        }
+
+        if (onlyBeforeTurnId == null) {
+            val localBid = localActiveBubbleRef[0]
+            val localPartial = localActivePartialRef[0]
+            localActiveBubbleRef[0] = null
+            localActivePartialRef[0] = null
+            if (
+                translateUnfinishedSpeech &&
+                localPartial != null &&
+                hasEnoughSpeechForLivePreview(localPartial.first) &&
+                !shouldFilterOwnVoiceForLockedDirection(localPartial.first, curCfg.foreignLanguage, curCfg.translationDirection)
+            ) {
+                handleAsrAndTranslate(
+                    asr = AsrResult(
+                        text = localPartial.first,
+                        detectedLang = localPartial.second,
+                        asrLatencyMs = 80L,
+                        usedRealSenseVoice = true,
+                        usedStreamingZipformer = true,
+                        totalDecodeMs = 80L,
+                    ),
+                    existingBubbleId = localBid,
+                )
+            } else if (localBid != null) {
+                orphanIds.add(localBid)
+            }
+            cloudSlicer.resetAll()
+        }
+
+        if (orphanIds.isNotEmpty()) {
+            SpaceBubbleStore.discardOrphanedPlaceholders(orphanIds)
+        }
+    }
 
     fun resolveDesiredMicRoute(snap: SpaceBubbleUiState): ActiveMicRoute {
         val canAutoFetchOnPico = ApiConfigStore.isPicoSpatialDevice(context) &&
@@ -522,12 +700,14 @@ fun HomeStage() {
         bannerMessage: String? = null,
         initialPcmChunks: List<ByteArray> = emptyList(),
     ) {
+        flushOrCleanupPendingLiveBubbles(translateUnfinishedSpeech = true)
         activeMicRoute = ActiveMicRoute.LOCAL_ZIPFORMER
         DoubaoSeedRealtimeClient.setAutoReconnectEnabled(true)
         DoubaoSeedRealtimeClient.setLiveMicActive(false)
         DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(false)
         DoubaoSeedRealtimeClient.setLiveListener(null)
-        val activeBubbleRef = arrayOf<Long?>(null)
+        localActiveBubbleRef[0] = null
+        localActivePartialRef[0] = null
         val engineLabel = if (SenseVoiceAsrEngine.isStreamingZipformerActive()) "Zipformer 流式" else "端侧 ASR"
         SpaceBubbleStore.setListeningMic(true, bannerMessage ?: "正在启动 $engineLabel 实时麦克风收音…")
         SenseVoiceAsrEngine.startMicCapture(
@@ -540,9 +720,10 @@ fun HomeStage() {
                 val curLang = curSnap.apiSettings.foreignLanguage
                 val curDir = curSnap.apiSettings.translationDirection
                 if (shouldFilterOwnVoiceForLockedDirection(partialText, curLang, curDir)) {
-                    val oldBid = activeBubbleRef[0]
+                    val oldBid = localActiveBubbleRef[0]
+                    localActiveBubbleRef[0] = null
+                    localActivePartialRef[0] = null
                     if (oldBid != null) {
-                        activeBubbleRef[0] = null
                         SpaceBubbleStore.discardProvisionalBubble(
                             oldBid,
                             "已过滤本方说话声（当前锁定：${curDir.dockLabel(curLang)}）",
@@ -550,12 +731,13 @@ fun HomeStage() {
                     }
                     return@startMicCapture
                 }
+                localActivePartialRef[0] = partialText to detectedLang
                 val plan = resolveTurnDirection(
                     detectedLangCode = detectedLang,
                     foreignLang = curLang,
                     direction = curDir,
                 )
-                val bid = activeBubbleRef[0]
+                val bid = localActiveBubbleRef[0]
                 if (bid == null) {
                     if (!hasEnoughSpeechForLivePreview(partialText)) {
                         return@startMicCapture
@@ -572,7 +754,7 @@ fun HomeStage() {
                         unhideIfDismissed = true,
                     )
                     if (createdId > 0L) {
-                        activeBubbleRef[0] = createdId
+                        localActiveBubbleRef[0] = createdId
                     }
                 } else {
                     SpaceBubbleStore.updateBubbleTranslation(
@@ -590,8 +772,9 @@ fun HomeStage() {
                 }
             },
             onUtterance = { asr ->
-                val bid = activeBubbleRef[0]
-                activeBubbleRef[0] = null
+                val bid = localActiveBubbleRef[0]
+                localActiveBubbleRef[0] = null
+                localActivePartialRef[0] = null
                 handleAsrAndTranslate(asr, existingBubbleId = bid)
             },
         )
@@ -600,14 +783,13 @@ fun HomeStage() {
     fun stopMicSession(bannerMessage: String = "已停止麦克风收音") {
         micRouteGeneration++
         activeMicRoute = ActiveMicRoute.NONE
-        liveTurnToBubbleId.clear()
-        filteredTurnIds.clear()
-        confirmedForeignTurnIds.clear()
         SenseVoiceAsrEngine.stopMicCapture()
         DoubaoSeedRealtimeClient.setAutoReconnectEnabled(true)
         DoubaoSeedRealtimeClient.setLiveMicActive(false)
         DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(false)
         DoubaoSeedRealtimeClient.setLiveListener(null)
+        // Translate any already-recognized sentence before stopping mic so it never vanishes or freezes!
+        flushOrCleanupPendingLiveBubbles(translateUnfinishedSpeech = true)
         SpaceBubbleStore.setListeningMic(false, bannerMessage)
     }
 
@@ -618,16 +800,18 @@ fun HomeStage() {
         SenseVoiceAsrEngine.stopMicCapture()
         DoubaoSeedRealtimeClient.setLiveMicActive(false)
         DoubaoSeedRealtimeClient.setLiveListener(null)
-        liveTurnToBubbleId.clear()
-        filteredTurnIds.clear()
-        confirmedForeignTurnIds.clear()
+        flushOrCleanupPendingLiveBubbles(translateUnfinishedSpeech = true)
 
         when (desired) {
             ActiveMicRoute.DOUBAO_FULL_DUPLEX -> {
                 SpaceBubbleStore.setListeningMic(true, "麦克风已实时收音，正在握手豆包全双工同传…")
                 DoubaoSeedRealtimeClient.clearPendingLiveAudio()
                 DoubaoSeedRealtimeClient.setAutoReconnectEnabled(false)
-                DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(false)
+                // Default to ASR-only + stateless <speech> NMT whenever stateless NMT is ready (or on PICO where trial keys auto-provision)
+                // so Seed-Realtime's end-to-end voice-assistant dialogue layer is silenced at response.created and NEVER chats!
+                val initialStatelessAntiChat = hasDirectStatelessNmt(snap.apiSettings) ||
+                    ApiConfigStore.isPicoSpatialDevice(context)
+                DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(initialStatelessAntiChat)
                 DoubaoSeedRealtimeClient.setLiveMicActive(true)
                 DoubaoSeedRealtimeClient.setLiveListener(object : DoubaoLiveStreamListener {
                     override fun onConnectionState(connected: Boolean, detail: String) {
@@ -636,13 +820,42 @@ fun HomeStage() {
                     }
 
                     override fun onTurnStarted(turnId: Long, itemId: String) {
-                        // Never push a blank placeholder bubble on server round start!
+                        if (routeGen != micRouteGeneration) return
+                        flushOrCleanupPendingLiveBubbles(onlyBeforeTurnId = turnId, translateUnfinishedSpeech = true)
                     }
 
                     override fun onLiveTranscript(turnId: Long, itemId: String, transcript: String, detectedLang: String) {
                         if (routeGen != micRouteGeneration) return
+                        flushOrCleanupPendingLiveBubbles(onlyBeforeTurnId = turnId, translateUnfinishedSpeech = true)
                         val curCfg = SpaceBubbleStore.state.value.apiSettings
-                        if (shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection)) {
+                        liveTurnLatestTranscript[turnId] = transcript to detectedLang
+
+                        // Progressive sentence/clause slicing FIRST so an interjection mid-turn never clears or blocks
+                        // earlier/later opposite-speaker sentences in a 20-30s continuous video turn!
+                        val step = cloudSlicer.onPartialTranscript(
+                            turnId = turnId,
+                            rawTranscript = transcript,
+                            nowMs = SystemClock.elapsedRealtime(),
+                        )
+                        for (committedSlice in step.committedSlices) {
+                            liveTurnSlicedCount[turnId] = (liveTurnSlicedCount[turnId] ?: 0) + 1
+                            val sliceBid = liveTurnToBubbleId.remove(turnId)
+                            handleAsrAndTranslate(
+                                asr = AsrResult(
+                                    text = committedSlice,
+                                    detectedLang = detectedLang,
+                                    asrLatencyMs = 85L,
+                                    usedRealSenseVoice = false,
+                                    usedStreamingZipformer = false,
+                                    usedCloudStreamingAsr = true,
+                                    totalDecodeMs = 85L,
+                                ),
+                                existingBubbleId = sliceBid,
+                            )
+                        }
+
+                        val preview = step.activePreview
+                        if (shouldFilterOwnVoiceForLockedDirection(preview, curCfg.foreignLanguage, curCfg.translationDirection)) {
                             confirmedForeignTurnIds.remove(turnId)
                             filteredTurnIds.add(turnId)
                             DoubaoSeedRealtimeClient.cancelActiveResponse()
@@ -655,17 +868,20 @@ fun HomeStage() {
                             }
                             return
                         }
-                        if (!hasEnoughSpeechForLivePreview(transcript) && !liveTurnToBubbleId.containsKey(turnId)) {
+
+                        filteredTurnIds.remove(turnId)
+                        if (preview.isNotBlank()) {
+                            confirmedForeignTurnIds.add(turnId)
+                        }
+                        if (!hasEnoughSpeechForLivePreview(preview)) {
                             return
                         }
-                        filteredTurnIds.remove(turnId)
-                        confirmedForeignTurnIds.add(turnId)
                         val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
                         val existingBid = liveTurnToBubbleId[turnId]
                         if (existingBid == null) {
                             val created = SpaceBubbleStore.pushBubble(
                                 speaker = plan.speaker,
-                                originalText = transcript,
+                                originalText = preview,
                                 translatedText = "实时同传中…",
                                 engineLabel = "豆包全双工长连接",
                                 latencyMs = 0L,
@@ -684,7 +900,7 @@ fun HomeStage() {
                                 latencyMs = 0L,
                                 engineLabel = "豆包全双工 · 边说边译",
                                 isStreaming = true,
-                                originalText = transcript,
+                                originalText = preview,
                                 speaker = plan.speaker,
                                 roleLabel = plan.roleLabel,
                                 directionLabel = plan.directionLabel,
@@ -696,13 +912,30 @@ fun HomeStage() {
                     override fun onLiveTranslationDelta(turnId: Long, partialText: String, ttftMs: Long) {
                         if (routeGen != micRouteGeneration) return
                         if (turnId in filteredTurnIds || isSkippedOwnVoiceToken(partialText)) return
+                        // If progressive slicer already sliced this long turn, let remainder finish cleanly via slicer
+                        if ((liveTurnSlicedCount[turnId] ?: 0) > 0) return
+                        val cleanedPartial = DoubaoOutputGuard.sanitizeTranslation(partialText)
+                        if (cleanedPartial.isEmpty()) return
                         val curCfg = SpaceBubbleStore.state.value.apiSettings
-                        // Only abort mid-stream for wrong target script if ASR hasn't already confirmed foreign input
-                        // and the foreign output exceeds 18 chars (so proper nouns like "SpaceBubble ..." aren't killed!)
+                        val latestTr = liveTurnLatestTranscript[turnId]?.first.orEmpty()
+                        val latestLang = liveTurnLatestTranscript[turnId]?.second ?: curCfg.foreignLanguage.code
+                        // Reject chatbot English replies (e.g. "Hi there! How can I help...") immediately mid-stream!
+                        if (
+                            cleanedPartial.length >= 12 &&
+                            DoubaoOutputGuard.needsStatelessRepair(
+                                transcript = latestTr,
+                                cleanedTranslation = cleanedPartial,
+                                detectedSourceLang = latestLang,
+                                foreignLang = curCfg.foreignLanguage,
+                                direction = curCfg.translationDirection,
+                            )
+                        ) {
+                            return
+                        }
                         if (
                             turnId !in confirmedForeignTurnIds &&
-                            partialText.trim().length >= 18 &&
-                            isWrongTargetLanguageOutput(partialText, curCfg.foreignLanguage, curCfg.translationDirection, isFinal = false)
+                            cleanedPartial.length >= 18 &&
+                            isWrongTargetLanguageOutput(cleanedPartial, curCfg.foreignLanguage, curCfg.translationDirection, isFinal = false)
                         ) {
                             filteredTurnIds.add(turnId)
                             DoubaoSeedRealtimeClient.cancelActiveResponse()
@@ -720,13 +953,14 @@ fun HomeStage() {
                             foreignLang = curCfg.foreignLanguage,
                             direction = curCfg.translationDirection,
                         )
+                        val clampedTtft = ttftMs.coerceIn(1L, 3_500L)
                         val bid = liveTurnToBubbleId[turnId] ?: run {
                             val created = SpaceBubbleStore.pushBubble(
                                 speaker = plan.speaker,
                                 originalText = "同传听译中…",
-                                translatedText = partialText,
-                                engineLabel = "豆包全双工 · ${ttftMs}ms",
-                                latencyMs = ttftMs,
+                                translatedText = cleanedPartial,
+                                engineLabel = "豆包全双工 · ${clampedTtft}ms",
+                                latencyMs = clampedTtft,
                                 isStreaming = true,
                                 roleLabel = plan.roleLabel,
                                 directionLabel = plan.directionLabel,
@@ -741,9 +975,9 @@ fun HomeStage() {
                         }
                         SpaceBubbleStore.updateBubbleTranslation(
                             id = bid,
-                            translatedText = partialText,
-                            latencyMs = ttftMs,
-                            engineLabel = "豆包全双工 · ${ttftMs}ms",
+                            translatedText = cleanedPartial,
+                            latencyMs = clampedTtft,
+                            engineLabel = "豆包全双工 · ${clampedTtft}ms",
                             isStreaming = true,
                             unhideIfDismissed = true,
                         )
@@ -760,18 +994,23 @@ fun HomeStage() {
                     ) {
                         if (routeGen != micRouteGeneration) return
                         confirmedForeignTurnIds.remove(turnId)
+                        val latestRaw = transcript.ifBlank { liveTurnLatestTranscript[turnId]?.first.orEmpty() }
+                        liveTurnLatestTranscript.remove(turnId)
+                        val slicedSoFar = liveTurnSlicedCount.remove(turnId) ?: 0
+                        val remainder = cloudSlicer.flushRemainder(turnId, latestRaw, SystemClock.elapsedRealtime())
                         val curCfg = SpaceBubbleStore.state.value.apiSettings
-                        val ownVoiceByTranscript = transcript.isNotBlank() &&
-                            shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection)
-                        val ownVoiceByOutputOnly = transcript.isBlank() &&
+
+                        val checkText = remainder.ifBlank { LiveSentenceSlicer.normalizeAsrSpacing(latestRaw) }
+                        val ownVoiceByTranscript = checkText.isNotBlank() &&
+                            shouldFilterOwnVoiceForLockedDirection(checkText, curCfg.foreignLanguage, curCfg.translationDirection)
+                        val ownVoiceByOutputOnly = latestRaw.isBlank() &&
                             isWrongTargetLanguageOutput(translatedText, curCfg.foreignLanguage, curCfg.translationDirection, isFinal = true)
+                        filteredTurnIds.remove(turnId)
                         if (
-                            turnId in filteredTurnIds ||
                             isSkippedOwnVoiceToken(translatedText) ||
                             ownVoiceByTranscript ||
                             ownVoiceByOutputOnly
                         ) {
-                            filteredTurnIds.remove(turnId)
                             val oldBid = liveTurnToBubbleId.remove(turnId)
                             val msg = "已过滤本方说话声（当前锁定：${curCfg.translationDirection.dockLabel(curCfg.foreignLanguage)}）"
                             if (oldBid != null) {
@@ -781,15 +1020,67 @@ fun HomeStage() {
                             }
                             return
                         }
-                        val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
+
                         val existingBid = liveTurnToBubbleId.remove(turnId)
+                        // 1. If continuous slicer already translated earlier sentences in this turn, translate ONLY the remaining tail!
+                        if (slicedSoFar > 0) {
+                            if (remainder.isNotBlank() && hasEnoughSpeechForLivePreview(remainder)) {
+                                handleAsrAndTranslate(
+                                    asr = AsrResult(
+                                        text = remainder,
+                                        detectedLang = detectedLang,
+                                        asrLatencyMs = ttftMs.coerceIn(1L, 900L),
+                                        usedRealSenseVoice = false,
+                                        usedStreamingZipformer = false,
+                                        usedCloudStreamingAsr = true,
+                                        totalDecodeMs = ttftMs.coerceIn(1L, 900L),
+                                    ),
+                                    existingBubbleId = existingBid,
+                                )
+                            } else if (existingBid != null) {
+                                SpaceBubbleStore.discardOrphanedPlaceholders(listOf(existingBid))
+                            }
+                            return
+                        }
+
+                        // 2. Strip conversational prefixes and auto-repair chatbot replies (e.g. "hello -> Hi there!...")
+                        val cleanedOut = DoubaoOutputGuard.sanitizeTranslation(translatedText)
+                        val effectiveSource = remainder.ifBlank { LiveSentenceSlicer.normalizeAsrSpacing(latestRaw) }
+                        if (
+                            effectiveSource.isNotBlank() &&
+                            DoubaoOutputGuard.needsStatelessRepair(
+                                transcript = effectiveSource,
+                                cleanedTranslation = cleanedOut,
+                                detectedSourceLang = detectedLang,
+                                foreignLang = curCfg.foreignLanguage,
+                                direction = curCfg.translationDirection,
+                            )
+                        ) {
+                            Log.i(TAG, "Auto-repairing chatty/truncated Doubao reply via stateless NMT: src=\"$effectiveSource\" rawOut=\"$cleanedOut\"")
+                            handleAsrAndTranslate(
+                                asr = AsrResult(
+                                    text = effectiveSource,
+                                    detectedLang = detectedLang,
+                                    asrLatencyMs = 75L,
+                                    usedRealSenseVoice = false,
+                                    usedStreamingZipformer = false,
+                                    usedCloudStreamingAsr = true,
+                                    totalDecodeMs = 75L,
+                                ),
+                                existingBubbleId = existingBid,
+                            )
+                            return
+                        }
+
+                        val clampedTtft = ttftMs.coerceIn(1L, 3_500L)
+                        val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
                         if (existingBid == null) {
                             SpaceBubbleStore.pushBubble(
                                 speaker = plan.speaker,
-                                originalText = transcript.ifEmpty { "（豆包实时语音）" },
-                                translatedText = translatedText,
-                                engineLabel = "豆包全双工 (${if (warm) "热连接" else "首帧"}) · ${ttftMs}ms",
-                                latencyMs = ttftMs,
+                                originalText = effectiveSource.ifEmpty { "（豆包实时语音）" },
+                                translatedText = cleanedOut,
+                                engineLabel = "豆包全双工 (${if (warm) "热连接" else "首帧"}) · ${clampedTtft}ms",
+                                latencyMs = clampedTtft,
                                 isStreaming = false,
                                 roleLabel = plan.roleLabel,
                                 directionLabel = plan.directionLabel,
@@ -798,11 +1089,11 @@ fun HomeStage() {
                         } else {
                             SpaceBubbleStore.updateBubbleTranslation(
                                 id = existingBid,
-                                translatedText = translatedText,
-                                latencyMs = ttftMs,
-                                engineLabel = "豆包全双工 (${if (warm) "热连接" else "首帧"}) · ${ttftMs}ms",
+                                translatedText = cleanedOut,
+                                latencyMs = clampedTtft,
+                                engineLabel = "豆包全双工 (${if (warm) "热连接" else "首帧"}) · ${clampedTtft}ms",
                                 isStreaming = false,
-                                originalText = transcript.ifEmpty { null },
+                                originalText = effectiveSource.ifEmpty { null },
                                 speaker = plan.speaker,
                                 roleLabel = plan.roleLabel,
                                 directionLabel = plan.directionLabel,
@@ -811,9 +1102,98 @@ fun HomeStage() {
                         }
                     }
 
+                    override fun onLiveAsrFinalized(
+                        turnId: Long,
+                        transcript: String,
+                        detectedLang: String,
+                        tailLatencyMs: Long,
+                        warm: Boolean,
+                    ) {
+                        if (routeGen != micRouteGeneration) return
+                        confirmedForeignTurnIds.remove(turnId)
+                        filteredTurnIds.remove(turnId)
+                        val latestRaw = transcript.ifBlank { liveTurnLatestTranscript[turnId]?.first.orEmpty() }
+                        liveTurnLatestTranscript.remove(turnId)
+                        liveTurnSlicedCount.remove(turnId)
+                        val bid = liveTurnToBubbleId.remove(turnId)
+                        val remainder = cloudSlicer.flushRemainder(turnId, latestRaw, SystemClock.elapsedRealtime())
+                        val curCfg = SpaceBubbleStore.state.value.apiSettings
+                        val ownVoice = remainder.isNotBlank() &&
+                            shouldFilterOwnVoiceForLockedDirection(remainder, curCfg.foreignLanguage, curCfg.translationDirection)
+                        if (remainder.isBlank() || ownVoice) {
+                            if (bid != null) {
+                                if (ownVoice) {
+                                    SpaceBubbleStore.discardProvisionalBubble(
+                                        bid,
+                                        "已过滤本方说话声（当前锁定：${curCfg.translationDirection.dockLabel(curCfg.foreignLanguage)}）",
+                                    )
+                                } else {
+                                    SpaceBubbleStore.discardOrphanedPlaceholders(listOf(bid))
+                                }
+                            } else if (ownVoice) {
+                                SpaceBubbleStore.updateStatusBanner(
+                                    "已过滤本方说话声（当前锁定：${curCfg.translationDirection.dockLabel(curCfg.foreignLanguage)}）"
+                                )
+                            }
+                            return
+                        }
+                        val clampedTail = tailLatencyMs.coerceIn(1L, 1_200L)
+                        handleAsrAndTranslate(
+                            asr = AsrResult(
+                                text = remainder,
+                                detectedLang = detectedLang,
+                                asrLatencyMs = clampedTail,
+                                usedRealSenseVoice = false,
+                                usedStreamingZipformer = false,
+                                usedCloudStreamingAsr = true,
+                                totalDecodeMs = clampedTail,
+                            ),
+                            existingBubbleId = bid,
+                        )
+                    }
+
+                    override fun onLiveResponseInterrupted(
+                        turnId: Long,
+                        transcript: String,
+                        partialTranslation: String,
+                        detectedLang: String,
+                    ) {
+                        if (routeGen != micRouteGeneration) return
+                        confirmedForeignTurnIds.remove(turnId)
+                        filteredTurnIds.remove(turnId)
+                        val latestRaw = transcript.ifBlank { liveTurnLatestTranscript[turnId]?.first.orEmpty() }
+                        liveTurnLatestTranscript.remove(turnId)
+                        liveTurnSlicedCount.remove(turnId)
+                        val existingBid = liveTurnToBubbleId.remove(turnId)
+                        val remainder = cloudSlicer.flushRemainder(turnId, latestRaw, SystemClock.elapsedRealtime())
+                        val curCfg = SpaceBubbleStore.state.value.apiSettings
+                        if (
+                            remainder.isNotBlank() &&
+                            hasEnoughSpeechForLivePreview(remainder) &&
+                            !shouldFilterOwnVoiceForLockedDirection(remainder, curCfg.foreignLanguage, curCfg.translationDirection)
+                        ) {
+                            Log.i(TAG, "Completing barge-in interrupted Doubao turn=$turnId via stateless NMT: \"$remainder\"")
+                            handleAsrAndTranslate(
+                                asr = AsrResult(
+                                    text = remainder,
+                                    detectedLang = detectedLang,
+                                    asrLatencyMs = 85L,
+                                    usedRealSenseVoice = false,
+                                    usedStreamingZipformer = false,
+                                    usedCloudStreamingAsr = true,
+                                    totalDecodeMs = 85L,
+                                ),
+                                existingBubbleId = existingBid,
+                            )
+                        } else if (existingBid != null) {
+                            SpaceBubbleStore.discardOrphanedPlaceholders(listOf(existingBid))
+                        }
+                    }
+
                     override fun onLiveSocketLost(reason: String) {
                         if (routeGen == micRouteGeneration && activeMicRoute == ActiveMicRoute.DOUBAO_FULL_DUPLEX) {
                             val preAudio = DoubaoSeedRealtimeClient.drainPendingLiveAudio()
+                            flushOrCleanupPendingLiveBubbles(translateUnfinishedSpeech = true)
                             scope.launch {
                                 startLocalZipformerMic(
                                     bannerMessage = "豆包多次重连未通，已无感切至本地流式 + DeepSeek 互备",
@@ -836,11 +1216,13 @@ fun HomeStage() {
                     onChunk100ms = { pcm -> DoubaoSeedRealtimeClient.sendLiveAudioChunk(pcm) },
                     onSpeechSegmentEnded = { DoubaoSeedRealtimeClient.notifyLiveSpeechSegmentEnded() },
                     onIdleKeepalive = { DoubaoSeedRealtimeClient.sendIdleKeepalive() },
+                    onPeriodicTurnBoundary = { DoubaoSeedRealtimeClient.commitLongContinuousTurnIfNeeded() },
                 )
 
                 scope.launch {
                     val freshSettings = ensureCloudTrialKeysIfMissing(TranslationEngine.DOUBAO_CLOUD)
                     if (routeGen != micRouteGeneration || !SpaceBubbleStore.state.value.isListeningMic) return@launch
+                    DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(hasDirectStatelessNmt(freshSettings))
                     val ok = if (freshSettings.doubaoApiKey.isNotBlank()) {
                         DoubaoSeedRealtimeClient.ensureConnected(freshSettings, timeoutMs = 2_800L).first
                     } else {
@@ -873,13 +1255,42 @@ fun HomeStage() {
                     }
 
                     override fun onTurnStarted(turnId: Long, itemId: String) {
-                        // Never push a blank placeholder bubble on server round start!
+                        if (routeGen != micRouteGeneration) return
+                        flushOrCleanupPendingLiveBubbles(onlyBeforeTurnId = turnId, translateUnfinishedSpeech = true)
                     }
 
                     override fun onLiveTranscript(turnId: Long, itemId: String, transcript: String, detectedLang: String) {
                         if (routeGen != micRouteGeneration) return
+                        flushOrCleanupPendingLiveBubbles(onlyBeforeTurnId = turnId, translateUnfinishedSpeech = true)
                         val curCfg = SpaceBubbleStore.state.value.apiSettings
-                        if (shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection)) {
+                        liveTurnLatestTranscript[turnId] = transcript to detectedLang
+
+                        // Progressive sentence/clause slicing FIRST so 30s YouTube monologues translate sentence-by-sentence
+                        // without a brief mid-turn interjection wiping or blocking other slices!
+                        val step = cloudSlicer.onPartialTranscript(
+                            turnId = turnId,
+                            rawTranscript = transcript,
+                            nowMs = SystemClock.elapsedRealtime(),
+                        )
+                        for (committedSlice in step.committedSlices) {
+                            liveTurnSlicedCount[turnId] = (liveTurnSlicedCount[turnId] ?: 0) + 1
+                            val sliceBid = liveTurnToBubbleId.remove(turnId)
+                            handleAsrAndTranslate(
+                                asr = AsrResult(
+                                    text = committedSlice,
+                                    detectedLang = detectedLang,
+                                    asrLatencyMs = 80L,
+                                    usedRealSenseVoice = false,
+                                    usedStreamingZipformer = false,
+                                    usedCloudStreamingAsr = true,
+                                    totalDecodeMs = 80L,
+                                ),
+                                existingBubbleId = sliceBid,
+                            )
+                        }
+
+                        val preview = step.activePreview
+                        if (shouldFilterOwnVoiceForLockedDirection(preview, curCfg.foreignLanguage, curCfg.translationDirection)) {
                             filteredTurnIds.add(turnId)
                             DoubaoSeedRealtimeClient.cancelActiveResponse()
                             val oldBid = liveTurnToBubbleId.remove(turnId)
@@ -891,16 +1302,17 @@ fun HomeStage() {
                             }
                             return
                         }
-                        if (!hasEnoughSpeechForLivePreview(transcript) && !liveTurnToBubbleId.containsKey(turnId)) {
+
+                        filteredTurnIds.remove(turnId)
+                        if (!hasEnoughSpeechForLivePreview(preview)) {
                             return
                         }
-                        filteredTurnIds.remove(turnId)
                         val plan = resolveTurnDirection(detectedLang, curCfg.foreignLanguage, curCfg.translationDirection)
                         val existingBid = liveTurnToBubbleId[turnId]
                         if (existingBid == null) {
                             val created = SpaceBubbleStore.pushBubble(
                                 speaker = plan.speaker,
-                                originalText = transcript,
+                                originalText = preview,
                                 translatedText = "边说边识中…",
                                 engineLabel = "DeepSeek · 云端流式ASR",
                                 latencyMs = 0L,
@@ -919,7 +1331,7 @@ fun HomeStage() {
                                 latencyMs = 0L,
                                 engineLabel = "DeepSeek · 云端流式ASR",
                                 isStreaming = true,
-                                originalText = transcript,
+                                originalText = preview,
                                 speaker = plan.speaker,
                                 roleLabel = plan.roleLabel,
                                 directionLabel = plan.directionLabel,
@@ -936,27 +1348,42 @@ fun HomeStage() {
                         warm: Boolean,
                     ) {
                         if (routeGen != micRouteGeneration) return
-                        val wasFiltered = filteredTurnIds.remove(turnId)
+                        filteredTurnIds.remove(turnId)
+                        val latestRaw = transcript.ifBlank { liveTurnLatestTranscript[turnId]?.first.orEmpty() }
+                        liveTurnLatestTranscript.remove(turnId)
+                        liveTurnSlicedCount.remove(turnId)
                         val bid = liveTurnToBubbleId.remove(turnId)
+                        val remainder = cloudSlicer.flushRemainder(turnId, latestRaw, SystemClock.elapsedRealtime())
                         val curCfg = SpaceBubbleStore.state.value.apiSettings
-                        if (wasFiltered || shouldFilterOwnVoiceForLockedDirection(transcript, curCfg.foreignLanguage, curCfg.translationDirection)) {
+                        val ownVoice = remainder.isNotBlank() &&
+                            shouldFilterOwnVoiceForLockedDirection(remainder, curCfg.foreignLanguage, curCfg.translationDirection)
+                        if (remainder.isBlank() || ownVoice) {
                             if (bid != null) {
-                                SpaceBubbleStore.discardProvisionalBubble(
-                                    bid,
-                                    "已过滤本方说话声（当前锁定：${curCfg.translationDirection.dockLabel(curCfg.foreignLanguage)}）",
+                                if (ownVoice) {
+                                    SpaceBubbleStore.discardProvisionalBubble(
+                                        bid,
+                                        "已过滤本方说话声（当前锁定：${curCfg.translationDirection.dockLabel(curCfg.foreignLanguage)}）",
+                                    )
+                                } else {
+                                    SpaceBubbleStore.discardOrphanedPlaceholders(listOf(bid))
+                                }
+                            } else if (ownVoice) {
+                                SpaceBubbleStore.updateStatusBanner(
+                                    "已过滤本方说话声（当前锁定：${curCfg.translationDirection.dockLabel(curCfg.foreignLanguage)}）"
                                 )
                             }
                             return
                         }
+                        val clampedTail = tailLatencyMs.coerceIn(1L, 1_200L)
                         handleAsrAndTranslate(
                             asr = AsrResult(
-                                text = transcript,
+                                text = remainder,
                                 detectedLang = detectedLang,
-                                asrLatencyMs = tailLatencyMs,
+                                asrLatencyMs = clampedTail,
                                 usedRealSenseVoice = false,
                                 usedStreamingZipformer = false,
                                 usedCloudStreamingAsr = true,
-                                totalDecodeMs = tailLatencyMs,
+                                totalDecodeMs = clampedTail,
                             ),
                             existingBubbleId = bid,
                         )
@@ -965,6 +1392,7 @@ fun HomeStage() {
                     override fun onLiveSocketLost(reason: String) {
                         if (routeGen == micRouteGeneration && activeMicRoute == ActiveMicRoute.DEEPSEEK_CLOUD_ASR) {
                             val preAudio = DoubaoSeedRealtimeClient.drainPendingLiveAudio()
+                            flushOrCleanupPendingLiveBubbles(translateUnfinishedSpeech = true)
                             scope.launch {
                                 startLocalZipformerMic(
                                     bannerMessage = "云端 ASR 波动，已无感切换至本地极速流式 → DeepSeek",
@@ -985,6 +1413,7 @@ fun HomeStage() {
                     onChunk100ms = { pcm -> DoubaoSeedRealtimeClient.sendLiveAudioChunk(pcm) },
                     onSpeechSegmentEnded = { DoubaoSeedRealtimeClient.notifyLiveSpeechSegmentEnded() },
                     onIdleKeepalive = { DoubaoSeedRealtimeClient.sendIdleKeepalive() },
+                    onPeriodicTurnBoundary = { DoubaoSeedRealtimeClient.commitLongContinuousTurnIfNeeded() },
                 )
 
                 scope.launch {
@@ -1053,6 +1482,15 @@ fun HomeStage() {
         }
     }
 
+    // Allow Console Window top bar to toggle live microphone via single authoritative Stage owner
+    var handledMicToggleNonce by remember { mutableIntStateOf(state.micToggleRequestNonce) }
+    LaunchedEffect(state.micToggleRequestNonce) {
+        if (state.micToggleRequestNonce != handledMicToggleNonce) {
+            handledMicToggleNonce = state.micToggleRequestNonce
+            toggleMicrophone()
+        }
+    }
+
     // Auto-start microphone as soon as user grants RECORD_AUDIO in the runtime permission dialog
     LaunchedEffect(micPermRetryNonce) {
         if (micPermRetryNonce <= 0) return@LaunchedEffect
@@ -1099,6 +1537,20 @@ fun HomeStage() {
             delay(waitMs + 30L)
         }
         SpaceBubbleStore.promotePendingBubbleIfReady()
+    }
+
+    // Keep Doubao anti-chat stateless-NMT mode dynamically synced if keys or local GGUF models change mid-session
+    LaunchedEffect(
+        state.isListeningMic,
+        state.engine,
+        state.apiSettings.deepSeekApiKey,
+        state.apiSettings.doubaoApiKey,
+        state.apiSettings.doubaoBaseUrl,
+        state.offlineNmtInstalledTiers,
+    ) {
+        if (state.isListeningMic && activeMicRoute == ActiveMicRoute.DOUBAO_FULL_DUPLEX) {
+            DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(hasDirectStatelessNmt(state.apiSettings))
+        }
     }
 
     // Auto-fetch PICO contest trial keys whenever user switches to Doubao or DeepSeek without keys configured
@@ -1149,10 +1601,7 @@ fun HomeStage() {
             SpaceBubbleStore.selectEngine(savedEngine)
         }
         if (savedApi.doubaoApiKey.isBlank() && savedApi.deepSeekApiKey.isBlank() && ApiConfigStore.isPicoSpatialDevice(context)) {
-            ApiConfigStore.fetchContestTrialConfig(context, savedApi).getOrNull()?.let { filled ->
-                savedApi = filled.settings
-                SpaceBubbleStore.updateApiSettings { savedApi }
-            }
+            savedApi = ensureCloudTrialKeysIfMissing(TranslationEngine.DOUBAO_CLOUD)
         }
         // On PICO devices with cloud keys ready and no prior explicit engine choice, default to Doubao real-time
         if (savedEngine == null && ApiConfigStore.isPicoSpatialDevice(context)) {
@@ -1211,12 +1660,22 @@ fun HomeStage() {
         }
     }
 
-    // Automatically re-check CAMERA permission and wake SpatialML face tracker whenever Activity resumes
-    // (including right after the first-launch system permission dialog closes or returning from OS settings)
+    // Automatically re-check CAMERA permission & wake SpatialML tracker on ON_RESUME, and release
+    // live microphone + background SpatialML NPU inference when the user presses Home (ON_STOP)!
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                SpaceBubbleStore.requestTrackerRetry()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    SpaceBubbleStore.requestTrackerRetry()
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    if (SpaceBubbleStore.state.value.isListeningMic) {
+                        stopMicSession("应用已退至后台，已自动停止麦克风收音")
+                    }
+                    DoubaoSeedRealtimeClient.disconnect()
+                    faceTracker.stop()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1372,6 +1831,7 @@ fun HomeStage() {
             DoubaoSeedRealtimeClient.setLiveAsrOnlyMode(false)
             DoubaoSeedRealtimeClient.setLiveListener(null)
             DoubaoSeedRealtimeClient.disconnect()
+            translationScope.cancel()
             LocalLlamaTranslator.release()
             faceTracker.stop()
             owner.destroy()

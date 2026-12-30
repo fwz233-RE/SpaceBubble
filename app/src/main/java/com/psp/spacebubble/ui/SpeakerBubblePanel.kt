@@ -106,7 +106,13 @@ fun SpeakerBubblePanel(
     }
 
     val hasLiveFooter = message != null && liveNextOriginal.isNotBlank() && liveNextOriginal != message.originalText
-    val cardHeight = if (hasLiveFooter) 272.dp else 244.dp
+    val isLongTranslation = message != null && bottomLineText.length > 36
+    val cardHeight = when {
+        hasLiveFooter && isLongTranslation -> 312.dp
+        isLongTranslation -> 284.dp
+        hasLiveFooter -> 276.dp
+        else -> 248.dp
+    }
 
     Column(
         modifier = Modifier
@@ -206,15 +212,25 @@ fun SpeakerBubblePanel(
                 overflow = TextOverflow.Ellipsis,
             )
 
+            val transFontSize = when {
+                message == null -> 23.sp
+                isLongTranslation -> 22.sp
+                else -> 26.sp
+            }
+            val transLineHeight = when {
+                message == null -> 31.sp
+                isLongTranslation -> 29.sp
+                else -> 34.sp
+            }
             Text(
                 text = bottomLineText,
                 style = PicoTheme.typography.headlineMedium.copy(
-                    fontSize = if (message != null) 27.sp else 23.sp,
-                    lineHeight = if (message != null) 35.sp else 31.sp,
+                    fontSize = transFontSize,
+                    lineHeight = transLineHeight,
                 ),
                 fontWeight = FontWeight.Bold,
                 color = tokens.onSurface,
-                maxLines = 2,
+                maxLines = if (isLongTranslation) 4 else 3,
                 overflow = TextOverflow.Ellipsis,
             )
 

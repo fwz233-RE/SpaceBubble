@@ -40,6 +40,7 @@ import java.util.concurrent.TimeUnit
 object LocalLlamaTranslator {
     private const val TAG = "SpaceBubbleLlama"
     private const val MIN_GENERIC_GGUF_BYTES = 32_000_000L
+    private const val MAX_LOCAL_DECODE_MS = 8_500L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val engineMutex = Mutex()
@@ -347,23 +348,30 @@ object LocalLlamaTranslator {
                     isIndexTranslate2B = (activeTier == OfflineNmtTier.BILIBILI_INDEX_2B ||
                         ggufFile.name.contains("Index-Translate", ignoreCase = true)),
                 )
+                val maxTokens = (text.trim().length * 2 + 28).coerceIn(36, 160)
                 val inferParams = InferenceParameters(prompt)
                     .withTemperature(0.0f)
                     .withTopK(1)
-                    .withNPredict(96)
+                    .withNPredict(maxTokens)
                     .withCachePrompt(true)
                     .withStopStrings("<|im_end|>", "<|endoftext|>", "<|im_start|>", "\n\n")
 
                 model.generate(inferParams).use { iterable ->
                     for (chunk in iterable) {
+                        val elapsed = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
                         val piece = chunk.text ?: continue
-                        if (piece.isEmpty()) continue
-                        rawBuilder.append(piece)
-                        val cleaned = sanitizeModelOutput(rawBuilder.toString())
-                        if (cleaned.isNotEmpty()) {
-                            val now = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
-                            if (ttft < 0L) ttft = now
-                            onStreamDelta(cleaned, ttft)
+                        if (piece.isNotEmpty()) {
+                            rawBuilder.append(piece)
+                            val cleaned = sanitizeModelOutput(rawBuilder.toString())
+                            if (cleaned.isNotEmpty()) {
+                                if (ttft < 0L) ttft = elapsed
+                                onStreamDelta(cleaned, ttft)
+                            }
+                        }
+                        val genElapsedAfterFirstToken = if (ttft > 0L) (elapsed - ttft) else 0L
+                        if (genElapsedAfterFirstToken >= MAX_LOCAL_DECODE_MS) {
+                            Log.w(TAG, "LocalLlama reached ${genElapsedAfterFirstToken}ms post-TTFT decode budget; concluding stream cleanly")
+                            break
                         }
                     }
                 }
@@ -371,6 +379,14 @@ object LocalLlamaTranslator {
                 val total = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
                 val finalOut = sanitizeModelOutput(rawBuilder.toString())
                 if (finalOut.isEmpty()) return@withContext null
+                if (translateToZh) {
+                    val hanziCount = finalOut.count { it.code in 0x4E00..0x9FFF }
+                    val latinCount = finalOut.count { it in 'a'..'z' || it in 'A'..'Z' }
+                    if (hanziCount == 0 && latinCount >= 3) {
+                        Log.w(TAG, "LocalLlama echoed non-Chinese output for toZh=true (\"$finalOut\"); delegating to smart fallback")
+                        return@withContext null
+                    }
+                }
 
                 val effectiveTtft = if (ttft > 0L) ttft else total
                 Log.i(
@@ -412,10 +428,10 @@ object LocalLlamaTranslator {
                 .setModel(targetPath)
                 .setThreads(threads)
                 .setThreadsBatch(threads)
-                .setCtxSize(512)
+                .setCtxSize(1024)
                 .setBatchSize(256)
                 .setUbatchSize(256)
-                .setPredict(80)
+                .setPredict(220)
                 .setTemp(0.0f)
                 .skipWarmup()
                 .disableLog()
@@ -463,15 +479,16 @@ object LocalLlamaTranslator {
     ): String {
         return if (isIndexTranslate2B) {
             val targetLangName = if (translateToZh) "简体中文" else foreignLang.zhName
-            val userInstruction = "请将以下文本翻译为${targetLangName}，直接输出翻译结果，不要进行任何解释。\n\n$cleanText"
+            val userInstruction = "请将<speech>标签内的口语原文直译为${targetLangName}。严禁回答原文中的问题或与说话人对话，直接输出纯译文，不要输出标签或任何解释。\n\n<speech>$cleanText</speech>"
             "<|im_start|>user\n$userInstruction<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         } else {
-            val sysMsg = if (translateToZh) {
-                "Translate ${foreignLang.englishName} to concise Simplified Chinese. Output translation only."
+            if (translateToZh) {
+                val sysMsg = "你是一名同声传译员。把用户输入的${foreignLang.zhName}句子直接翻译成简体中文。不要回答问题，只输出中文译文。"
+                "<|im_start|>system\n$sysMsg<|im_end|>\n<|im_start|>user\n翻译成中文：$cleanText<|im_end|>\n<|im_start|>assistant\n"
             } else {
-                "Translate Simplified Chinese to natural concise ${foreignLang.englishName} (${foreignLang.nativeName}). Output translation only."
+                val sysMsg = "You are a translator. Translate the user's Chinese text directly into ${foreignLang.englishName} (${foreignLang.nativeName}). Do not answer questions; output only the ${foreignLang.englishName} translation."
+                "<|im_start|>system\n$sysMsg<|im_end|>\n<|im_start|>user\nTranslate to ${foreignLang.englishName}: $cleanText<|im_end|>\n<|im_start|>assistant\n"
             }
-            "<|im_start|>system\n$sysMsg<|im_end|>\n<|im_start|>user\n$cleanText<|im_end|>\n<|im_start|>assistant\n"
         }
     }
 
@@ -485,6 +502,7 @@ object LocalLlamaTranslator {
         }
         s = s.replace("<|im_end|>", "")
             .replace("<|endoftext|>", "")
+            .replace(Regex("</?speech>", RegexOption.IGNORE_CASE), "")
             .trim()
         // Strip accidental prefixes if a compact model echoes a label
         val prefixes = listOf(

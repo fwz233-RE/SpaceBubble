@@ -19,6 +19,7 @@ import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.psp.spacebubble.state.detectEmulator
+import com.psp.spacebubble.translation.LiveSentenceSlicer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,6 +72,7 @@ object SenseVoiceAsrEngine {
     private const val STREAM_CHUNK_SAMPLES = 2560 // 160ms @ 16kHz
 
     private val initMutex = Mutex()
+    private val micSessionMutex = Mutex()
     @Volatile
     private var onlineRecognizer: OnlineRecognizer? = null
     @Volatile
@@ -83,6 +85,8 @@ object SenseVoiceAsrEngine {
     private var modelStatusMsg: String = "流式 ASR 模型检测中"
 
     private var micJob: Job? = null
+    @Volatile
+    private var lastActiveOrStoppingMicJob: Job? = null
 
     fun isModelReady(): Boolean = modelReady
     fun isStreamingZipformerActive(): Boolean = usingStreamingZipformer
@@ -129,9 +133,9 @@ object SenseVoiceAsrEngine {
                         ),
                         enableEndpoint = true,
                         endpointConfig = EndpointConfig(
-                            rule1 = EndpointRule(false, 1.8f, 0.0f),
-                            rule2 = EndpointRule(true, 0.78f, 0.0f),
-                            rule3 = EndpointRule(false, 0.0f, 14.0f),
+                            rule1 = EndpointRule(false, 1.6f, 0.0f),
+                            rule2 = EndpointRule(true, 0.58f, 0.0f),
+                            rule3 = EndpointRule(false, 0.0f, 9.0f),
                         ),
                         decodingMethod = "greedy_search",
                     )
@@ -176,9 +180,9 @@ object SenseVoiceAsrEngine {
                         ),
                         enableEndpoint = true,
                         endpointConfig = EndpointConfig(
-                            rule1 = EndpointRule(false, 1.8f, 0.0f),
-                            rule2 = EndpointRule(true, 0.78f, 0.0f),
-                            rule3 = EndpointRule(false, 0.0f, 14.0f),
+                            rule1 = EndpointRule(false, 1.6f, 0.0f),
+                            rule2 = EndpointRule(true, 0.58f, 0.0f),
+                            rule3 = EndpointRule(false, 0.0f, 9.0f),
                         ),
                         decodingMethod = "greedy_search",
                     )
@@ -446,8 +450,8 @@ object SenseVoiceAsrEngine {
         onPartial: ((partialText: String, detectedLang: String) -> Unit)? = null,
         initialPcmChunks: List<ByteArray> = emptyList(),
     ) {
-        val previousJob = micJob
-        micJob = scope.launch(Dispatchers.IO) {
+        val previousJob = lastActiveOrStoppingMicJob ?: micJob
+        val launchedJob = scope.launch(Dispatchers.IO) {
             if (previousJob != null) {
                 try {
                     previousJob.cancelAndJoin()
@@ -459,112 +463,117 @@ object SenseVoiceAsrEngine {
                 onStatus("麦克风需先推送端侧 ASR 模型，可使用下方 WAV 实测")
                 return@launch
             }
-            val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-            ).coerceAtLeast(SAMPLE_RATE / 2)
+            micSessionMutex.withLock {
+                if (!isActive) return@withLock
+                val minBuf = AudioRecord.getMinBufferSize(
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                ).coerceAtLeast(SAMPLE_RATE / 2)
 
-            val isEmu = detectEmulator()
-            val (recorder, micSourceLabel) = openPreferredAudioRecord(isEmulator = isEmu, minBuf = minBuf)
-            if (recorder == null) {
-                onStatus("当前环境未检测到可用麦克风硬件")
-                return@launch
-            }
-
-            val online = onlineRecognizer
-            if (online != null && onRawPcmUtterance == null) {
-                runStreamingZipformerMicLoop(
-                    recorder = recorder,
-                    rec = online,
-                    isFarFieldHeadset = !isEmu,
-                    micSourceLabel = micSourceLabel,
-                    initialPcmChunks = initialPcmChunks,
-                    onStatus = onStatus,
-                    onPartial = onPartial,
-                    onUtterance = onUtterance,
-                )
-                return@launch
-            }
-
-            // Fallback RMS endpoint loop for offline SenseVoice
-            val chunk = ShortArray(1600) // 100ms chunks
-            val utteranceBuffer = ArrayList<Float>(SAMPLE_RATE * 6)
-            var speechActive = false
-            var silenceChunks = 0
-
-            try {
-                recorder.startRecording()
-                onStatus("麦克风实时收音中（中英文自动识别）…")
-
-                if (initialPcmChunks.isNotEmpty()) {
-                    for (preBytes in initialPcmChunks) {
-                        if (preBytes.size < 2) continue
-                        val bb = ByteBuffer.wrap(preBytes).order(ByteOrder.LITTLE_ENDIAN)
-                        val count = preBytes.size / 2
-                        for (i in 0 until count) {
-                            utteranceBuffer.add(bb.getShort() / 32768f)
-                        }
-                    }
-                    if (utteranceBuffer.isNotEmpty()) {
-                        speechActive = true
-                    }
+                val isEmu = detectEmulator()
+                val (recorder, micSourceLabel) = openPreferredAudioRecord(isEmulator = isEmu, minBuf = minBuf)
+                if (recorder == null) {
+                    onStatus("当前环境未检测到可用麦克风硬件")
+                    return@withLock
                 }
 
-                while (isActive) {
-                    val read = recorder.read(chunk, 0, chunk.size)
-                    if (read <= 0) continue
+                val online = onlineRecognizer
+                if (online != null && onRawPcmUtterance == null) {
+                    runStreamingZipformerMicLoop(
+                        recorder = recorder,
+                        rec = online,
+                        isFarFieldHeadset = !isEmu,
+                        micSourceLabel = micSourceLabel,
+                        initialPcmChunks = initialPcmChunks,
+                        onStatus = onStatus,
+                        onPartial = onPartial,
+                        onUtterance = onUtterance,
+                    )
+                    return@withLock
+                }
 
-                    var sumSq = 0.0
-                    for (i in 0 until read) {
-                        val f = chunk[i] / 32768f
-                        sumSq += f * f
+                // Fallback RMS endpoint loop for offline SenseVoice
+                val chunk = ShortArray(1600) // 100ms chunks
+                val utteranceBuffer = ArrayList<Float>(SAMPLE_RATE * 6)
+                var speechActive = false
+                var silenceChunks = 0
+
+                try {
+                    recorder.startRecording()
+                    onStatus("麦克风实时收音中（中英文自动识别）…")
+
+                    if (initialPcmChunks.isNotEmpty()) {
+                        for (preBytes in initialPcmChunks) {
+                            if (preBytes.size < 2) continue
+                            val bb = ByteBuffer.wrap(preBytes).order(ByteOrder.LITTLE_ENDIAN)
+                            val count = preBytes.size / 2
+                            for (i in 0 until count) {
+                                utteranceBuffer.add(bb.getShort() / 32768f)
+                            }
+                        }
+                        if (utteranceBuffer.isNotEmpty()) {
+                            speechActive = true
+                        }
                     }
-                    val rms = sqrt(sumSq / read)
 
-                    if (rms > 0.022) {
-                        speechActive = true
-                        silenceChunks = 0
+                    while (isActive) {
+                        val read = recorder.read(chunk, 0, chunk.size)
+                        if (read <= 0) continue
+
+                        var sumSq = 0.0
                         for (i in 0 until read) {
-                            utteranceBuffer.add(chunk[i] / 32768f)
+                            val f = chunk[i] / 32768f
+                            sumSq += f * f
                         }
-                    } else if (speechActive) {
-                        silenceChunks++
-                        for (i in 0 until read) {
-                            utteranceBuffer.add(chunk[i] / 32768f)
-                        }
-                        if (silenceChunks >= 8 || utteranceBuffer.size >= SAMPLE_RATE * 8) {
-                            val pcm = utteranceBuffer.toFloatArray()
-                            utteranceBuffer.clear()
-                            speechActive = false
+                        val rms = sqrt(sumSq / read)
+
+                        if (rms > 0.022) {
+                            speechActive = true
                             silenceChunks = 0
+                            for (i in 0 until read) {
+                                utteranceBuffer.add(chunk[i] / 32768f)
+                            }
+                        } else if (speechActive) {
+                            silenceChunks++
+                            for (i in 0 until read) {
+                                utteranceBuffer.add(chunk[i] / 32768f)
+                            }
+                            if (silenceChunks >= 8 || utteranceBuffer.size >= SAMPLE_RATE * 8) {
+                                val pcm = utteranceBuffer.toFloatArray()
+                                utteranceBuffer.clear()
+                                speechActive = false
+                                silenceChunks = 0
 
-                            if (pcm.size >= SAMPLE_RATE / 3) {
-                                var handledByCloud = false
-                                if (onRawPcmUtterance != null) {
-                                    val rawBytes = floatPcmToS16LeBytes(pcm)
-                                    handledByCloud = onRawPcmUtterance(rawBytes)
-                                }
-                                if (!handledByCloud) {
-                                    val asr = decodeSamples(pcm, SAMPLE_RATE)
-                                    if (asr.text.isNotBlank()) {
-                                        onUtterance(asr)
+                                if (pcm.size >= SAMPLE_RATE / 3) {
+                                    var handledByCloud = false
+                                    if (onRawPcmUtterance != null) {
+                                        val rawBytes = floatPcmToS16LeBytes(pcm)
+                                        handledByCloud = onRawPcmUtterance(rawBytes)
+                                    }
+                                    if (!handledByCloud) {
+                                        val asr = decodeSamples(pcm, SAMPLE_RATE)
+                                        if (asr.text.isNotBlank()) {
+                                            onUtterance(asr)
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Mic loop ended", e)
+                } finally {
+                    try {
+                        recorder.stop()
+                    } catch (_: Exception) {
+                    }
+                    recorder.release()
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Mic loop ended", e)
-            } finally {
-                try {
-                    recorder.stop()
-                } catch (_: Exception) {
-                }
-                recorder.release()
             }
         }
+        micJob = launchedJob
+        lastActiveOrStoppingMicJob = launchedJob
     }
 
     private suspend fun runStreamingZipformerMicLoop(
@@ -581,13 +590,16 @@ object SenseVoiceAsrEngine {
         val floats = FloatArray(chunk.size)
         val tailPad240ms = FloatArray(SAMPLE_RATE / 4)
         val stream = rec.createStream()
+        val slicer = LiveSentenceSlicer()
+        var slicerTurnId = 1L
+        var agcGain = 1.8f
         var lastPartial = ""
         var segmentDecodeMs = 0L
         var trailingQuietChunks = 0
 
         try {
             recorder.startRecording()
-            onStatus("Zipformer 端侧流式收音中（$micSourceLabel · 边说边出字）…")
+            onStatus("Zipformer 端侧流式收音中（$micSourceLabel · 自动分句同传）…")
 
             // Replay any pre-buffered speech chunks captured while probing cloud WS so zero first words are lost
             if (initialPcmChunks.isNotEmpty()) {
@@ -595,10 +607,12 @@ object SenseVoiceAsrEngine {
                     val sampleCount = preBytes.size / 2
                     if (sampleCount <= 0) continue
                     val bb = ByteBuffer.wrap(preBytes).order(ByteOrder.LITTLE_ENDIAN)
-                    val preFloats = FloatArray(sampleCount)
-                    for (i in 0 until sampleCount) {
-                        preFloats[i] = bb.getShort() / 32768f
+                    val preShorts = ShortArray(sampleCount) { bb.getShort() }
+                    val preRms = computeRms(preShorts, sampleCount)
+                    if (isFarFieldHeadset) {
+                        agcGain = applyAdaptiveSpeechAgc(preShorts, sampleCount, preRms, agcGain)
                     }
+                    val preFloats = FloatArray(sampleCount) { preShorts[it] / 32768f }
                     val t0 = SystemClock.elapsedRealtime()
                     stream.acceptWaveform(preFloats, SAMPLE_RATE)
                     while (rec.isReady(stream)) {
@@ -619,7 +633,7 @@ object SenseVoiceAsrEngine {
 
                 val rawRms = computeRms(chunk, read)
                 if (isFarFieldHeadset) {
-                    applyFarFieldGentleGain(chunk, read, rawRms)
+                    agcGain = applyAdaptiveSpeechAgc(chunk, read, rawRms, agcGain)
                 }
                 val slice = if (read == floats.size) floats else FloatArray(read)
                 for (i in 0 until read) {
@@ -635,7 +649,7 @@ object SenseVoiceAsrEngine {
                 var text = cleanZipformerText(rec.getResult(stream).text)
                 if (text.isNotEmpty()) {
                     segmentDecodeMs += chunkCost
-                    if (rawRms < 0.0085) {
+                    if (rawRms < 0.0075) {
                         trailingQuietChunks++
                     } else {
                         trailingQuietChunks = 0
@@ -644,13 +658,38 @@ object SenseVoiceAsrEngine {
                     trailingQuietChunks = 0
                 }
 
-                if (text.isNotEmpty() && text != lastPartial) {
-                    lastPartial = text
-                    onPartial?.invoke(text, normalizeLang("", text))
+                // Progressive sentence/clause slicing so continuous English videos never pile up 14s walls of text!
+                if (text.isNotEmpty()) {
+                    val step = slicer.onPartialTranscript(
+                        turnId = slicerTurnId,
+                        rawTranscript = text,
+                        nowMs = SystemClock.elapsedRealtime(),
+                    )
+                    for (committedSlice in step.committedSlices) {
+                        val sliceLang = normalizeLang("", committedSlice)
+                        val tailMs = chunkCost.coerceAtLeast(1L)
+                        Log.i(TAG, "ZipformerStream progressive slice (lang=$sliceLang): $committedSlice")
+                        onUtterance(
+                            AsrResult(
+                                text = committedSlice,
+                                detectedLang = sliceLang,
+                                asrLatencyMs = tailMs,
+                                usedRealSenseVoice = true,
+                                usedStreamingZipformer = true,
+                                totalDecodeMs = segmentDecodeMs.coerceAtLeast(tailMs),
+                            )
+                        )
+                        lastPartial = ""
+                    }
+                    val preview = step.activePreview
+                    if (preview.isNotEmpty() && preview != lastPartial) {
+                        lastPartial = preview
+                        onPartial?.invoke(preview, normalizeLang("", preview))
+                    }
                 }
 
                 val neuralEndpoint = rec.isEndpoint(stream)
-                val fastSilenceEndpoint = !neuralEndpoint && text.isNotBlank() && trailingQuietChunks >= 8
+                val fastSilenceEndpoint = !neuralEndpoint && text.isNotBlank() && trailingQuietChunks >= 6
                 if (neuralEndpoint || fastSilenceEndpoint) {
                     var flushCost = 0L
                     if (fastSilenceEndpoint) {
@@ -662,13 +701,18 @@ object SenseVoiceAsrEngine {
                         text = cleanZipformerText(rec.getResult(stream).text).ifEmpty { text }
                         flushCost = SystemClock.elapsedRealtime() - f0
                     }
-                    if (text.isNotBlank()) {
+                    val remainder = slicer.flushRemainder(
+                        turnId = slicerTurnId,
+                        rawTranscript = text,
+                        nowMs = SystemClock.elapsedRealtime(),
+                    )
+                    if (remainder.isNotBlank()) {
                         val tailMs = (chunkCost + flushCost).coerceAtLeast(1L)
-                        val lang = normalizeLang("", text)
-                        Log.i(TAG, "ZipformerStream live endpoint (fast=$fastSilenceEndpoint, tailMs=${tailMs}ms, lang=$lang): $text")
+                        val lang = normalizeLang("", remainder)
+                        Log.i(TAG, "ZipformerStream live endpoint (fast=$fastSilenceEndpoint, tailMs=${tailMs}ms, lang=$lang): $remainder")
                         onUtterance(
                             AsrResult(
-                                text = text,
+                                text = remainder,
                                 detectedLang = lang,
                                 asrLatencyMs = tailMs,
                                 usedRealSenseVoice = true,
@@ -678,6 +722,7 @@ object SenseVoiceAsrEngine {
                         )
                     }
                     rec.reset(stream)
+                    slicerTurnId++
                     lastPartial = ""
                     segmentDecodeMs = 0L
                     trailingQuietChunks = 0
@@ -707,114 +752,124 @@ object SenseVoiceAsrEngine {
         onChunk100ms: (ByteArray) -> Unit,
         onSpeechSegmentEnded: () -> Unit = {},
         onIdleKeepalive: () -> Unit = {},
+        onPeriodicTurnBoundary: () -> Unit = {},
     ) {
-        val previousJob = micJob
-        micJob = scope.launch(Dispatchers.IO) {
+        val previousJob = lastActiveOrStoppingMicJob ?: micJob
+        val launchedJob = scope.launch(Dispatchers.IO) {
             if (previousJob != null) {
                 try {
                     previousJob.cancelAndJoin()
                 } catch (_: Exception) {
                 }
             }
-            val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-            ).coerceAtLeast(SAMPLE_RATE / 2)
+            micSessionMutex.withLock {
+                if (!isActive) return@withLock
+                val minBuf = AudioRecord.getMinBufferSize(
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                ).coerceAtLeast(SAMPLE_RATE / 2)
 
-            val isEmu = detectEmulator()
-            val (recorder, micSourceLabel) = openPreferredAudioRecord(isEmulator = isEmu, minBuf = minBuf)
-            if (recorder == null) {
-                onStatus("当前环境未检测到可用麦克风硬件")
-                return@launch
-            }
+                val isEmu = detectEmulator()
+                val (recorder, micSourceLabel) = openPreferredAudioRecord(isEmulator = isEmu, minBuf = minBuf)
+                if (recorder == null) {
+                    onStatus("当前环境未检测到可用麦克风硬件")
+                    return@withLock
+                }
 
-            val chunkShorts = ShortArray(1600) // 100ms @ 16kHz
-            val byteBuf = ByteBuffer.allocate(chunkShorts.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-            val preRoll = ArrayDeque<ByteArray>(4) // 400ms speech-onset pre-roll so soft initial consonants are never clipped
-            val cleanZero100ms = ByteArray(chunkShorts.size * 2)
-            val baseOnsetRms = if (isEmu) 0.0065 else 0.0074
-            val baseSustainRms = if (isEmu) 0.0052 else 0.0058
-            var ambientRms = if (isEmu) 0.0025 else 0.0042
-            var inSpeechWindow = false
-            var speechActiveChunks = 0
-            var quietChunksAfterSpeech = 0
-            var idleChunksSinceKeepalive = 0
+                val chunkShorts = ShortArray(1600) // 100ms @ 16kHz
+                val byteBuf = ByteBuffer.allocate(chunkShorts.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                val preRoll = ArrayDeque<ByteArray>(4) // 400ms speech-onset pre-roll so soft initial consonants are never clipped
+                val cleanZero100ms = ByteArray(chunkShorts.size * 2)
+                val baseOnsetRms = if (isEmu) 0.0065 else 0.0074
+                val baseSustainRms = if (isEmu) 0.0052 else 0.0058
+                var ambientRms = if (isEmu) 0.0025 else 0.0042
+                var inSpeechWindow = false
+                var speechActiveChunks = 0
+                var quietChunksAfterSpeech = 0
+                var idleChunksSinceKeepalive = 0
 
-            try {
-                recorder.startRecording()
-                onStatus("实时收音已就绪（$micSourceLabel · 100ms 零延迟推流）…")
-                while (isActive) {
-                    val read = recorder.read(chunkShorts, 0, chunkShorts.size)
-                    if (read <= 0) continue
-                    val rawRms = computeRms(chunkShorts, read)
-                    if (!isEmu) {
-                        applyFarFieldGentleGain(chunkShorts, read, rawRms)
-                    }
-                    byteBuf.clear()
-                    for (i in 0 until read) {
-                        byteBuf.putShort(chunkShorts[i])
-                    }
-                    val frameBytes = byteBuf.array().copyOf(read * 2)
-
-                    val onsetThreshold = maxOf(baseOnsetRms, ambientRms * 2.15)
-                    val sustainThreshold = maxOf(baseSustainRms, ambientRms * 1.62)
-
-                    if (!inSpeechWindow && rawRms >= onsetThreshold) {
-                        while (preRoll.isNotEmpty()) {
-                            onChunk100ms(preRoll.removeFirst())
+                try {
+                    recorder.startRecording()
+                    onStatus("实时收音已就绪（$micSourceLabel · 100ms 零延迟推流）…")
+                    while (isActive) {
+                        val read = recorder.read(chunkShorts, 0, chunkShorts.size)
+                        if (read <= 0) continue
+                        val rawRms = computeRms(chunkShorts, read)
+                        if (!isEmu) {
+                            applyFarFieldGentleGain(chunkShorts, read, rawRms)
                         }
-                        inSpeechWindow = true
-                        speechActiveChunks = 1
-                        quietChunksAfterSpeech = 0
-                        idleChunksSinceKeepalive = 0
-                        onChunk100ms(frameBytes)
-                    } else if (inSpeechWindow && rawRms >= sustainThreshold && speechActiveChunks < 130) {
-                        speechActiveChunks++
-                        quietChunksAfterSpeech = 0
-                        onChunk100ms(frameBytes)
-                    } else if (inSpeechWindow) {
-                        quietChunksAfterSpeech++
-                        if (quietChunksAfterSpeech <= 3 && speechActiveChunks < 130) {
-                            // First 300ms of natural inter-word pause: keep real audio so consonants stay smooth
+                        byteBuf.clear()
+                        for (i in 0 until read) {
+                            byteBuf.putShort(chunkShorts[i])
+                        }
+                        val frameBytes = byteBuf.array().copyOf(read * 2)
+
+                        val onsetThreshold = maxOf(baseOnsetRms, ambientRms * 2.15)
+                        val sustainThreshold = maxOf(baseSustainRms, ambientRms * 1.62)
+
+                        if (!inSpeechWindow && rawRms >= onsetThreshold) {
+                            while (preRoll.isNotEmpty()) {
+                                onChunk100ms(preRoll.removeFirst())
+                            }
+                            inSpeechWindow = true
+                            speechActiveChunks = 1
+                            quietChunksAfterSpeech = 0
+                            idleChunksSinceKeepalive = 0
                             onChunk100ms(frameBytes)
+                        } else if (inSpeechWindow && rawRms >= sustainThreshold) {
+                            speechActiveChunks++
+                            quietChunksAfterSpeech = 0
+                            onChunk100ms(frameBytes)
+                        } else if (inSpeechWindow) {
+                            quietChunksAfterSpeech++
+                            if (quietChunksAfterSpeech <= 3) {
+                                // First 300ms of natural inter-word pause: keep real audio so ZERO words are ever clipped
+                                onChunk100ms(frameBytes)
+                                if (speechActiveChunks >= 260 && quietChunksAfterSpeech == 2) {
+                                    speechActiveChunks = 0
+                                    onPeriodicTurnBoundary()
+                                }
+                            } else {
+                                // Append 800ms (8 chunks) of crisp digital silence after real quiet pause so server VAD
+                                // deterministically crosses its ~750ms endpoint window, then arm commit watchdog.
+                                val zeroFrame = if (read * 2 == cleanZero100ms.size) cleanZero100ms else ByteArray(read * 2)
+                                onChunk100ms(zeroFrame)
+                                if (quietChunksAfterSpeech >= 11) {
+                                    inSpeechWindow = false
+                                    speechActiveChunks = 0
+                                    quietChunksAfterSpeech = 0
+                                    idleChunksSinceKeepalive = 0
+                                    preRoll.clear()
+                                    onSpeechSegmentEnded()
+                                }
+                            }
                         } else {
-                            // Append 800ms (8 chunks) of crisp digital silence so server audio-clock VAD
-                            // deterministically crosses its ~750ms endpoint window, then arm commit watchdog.
-                            val zeroFrame = if (read * 2 == cleanZero100ms.size) cleanZero100ms else ByteArray(read * 2)
-                            onChunk100ms(zeroFrame)
-                            if (quietChunksAfterSpeech >= 11 || (speechActiveChunks >= 130 && quietChunksAfterSpeech >= 8)) {
-                                inSpeechWindow = false
-                                speechActiveChunks = 0
-                                quietChunksAfterSpeech = 0
+                            // Slowly track headset fan / room ambient noise floor only while outside speech
+                            val clampedSample = rawRms.coerceIn(0.0020, 0.0160)
+                            ambientRms = (ambientRms * 0.92 + clampedSample * 0.08).coerceIn(0.0025, 0.0155)
+                            if (preRoll.size >= 4) preRoll.removeFirst()
+                            preRoll.addLast(frameBytes)
+                            idleChunksSinceKeepalive++
+                            if (idleChunksSinceKeepalive >= 35) {
                                 idleChunksSinceKeepalive = 0
-                                preRoll.clear()
-                                onSpeechSegmentEnded()
+                                onIdleKeepalive()
                             }
                         }
-                    } else {
-                        // Slowly track headset fan / room ambient noise floor only while outside speech
-                        val clampedSample = rawRms.coerceIn(0.0020, 0.0160)
-                        ambientRms = (ambientRms * 0.92 + clampedSample * 0.08).coerceIn(0.0025, 0.0155)
-                        if (preRoll.size >= 4) preRoll.removeFirst()
-                        preRoll.addLast(frameBytes)
-                        idleChunksSinceKeepalive++
-                        if (idleChunksSinceKeepalive >= 35) {
-                            idleChunksSinceKeepalive = 0
-                            onIdleKeepalive()
-                        }
                     }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Live 100ms PCM stream ended", e)
+                } finally {
+                    try {
+                        recorder.stop()
+                    } catch (_: Exception) {
+                    }
+                    recorder.release()
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Live 100ms PCM stream ended", e)
-            } finally {
-                try {
-                    recorder.stop()
-                } catch (_: Exception) {
-                }
-                recorder.release()
             }
         }
+        micJob = launchedJob
+        lastActiveOrStoppingMicJob = launchedJob
     }
 
     /**
@@ -873,6 +928,39 @@ object SenseVoiceAsrEngine {
     }
 
     /**
+     * Smooth automatic gain control (AGC) normalizing quiet/medium far-field or external-speaker
+     * audio (~0.0035..0.045 RMS) toward Zipformer's optimal ~0.048 RMS acoustic operating point
+     * while gating sub-0.0024 headset fan hiss.
+     */
+    private fun applyAdaptiveSpeechAgc(
+        samples: ShortArray,
+        count: Int,
+        precomputedRms: Double,
+        prevGain: Float,
+    ): Float {
+        if (count <= 0) return prevGain
+        if (precomputedRms < 0.0024) {
+            for (i in 0 until count) {
+                samples[i] = (samples[i] * 0.40f).toInt().toShort()
+            }
+            return (prevGain * 0.90f + 1.6f * 0.10f).coerceIn(1.0f, 5.8f)
+        }
+        val targetRms = 0.048
+        val desired = if (precomputedRms < targetRms) {
+            (targetRms / precomputedRms).toFloat().coerceIn(1.15f, 5.8f)
+        } else {
+            1.0f
+        }
+        val blend = if (desired > prevGain) 0.38f else 0.55f
+        val nextGain = (prevGain * (1f - blend) + desired * blend).coerceIn(1.0f, 5.8f)
+        for (i in 0 until count) {
+            val boosted = (samples[i] * nextGain).toInt().coerceIn(-30500, 30500)
+            samples[i] = boosted.toShort()
+        }
+        return nextGain
+    }
+
+    /**
      * Soft far-field automatic gain boost for actual speech (1.5-2.5m conversational distance)
      * while attenuating quiet ambient room static so silence endpointing stays sub-0.5s crisp.
      */
@@ -882,13 +970,17 @@ object SenseVoiceAsrEngine {
         precomputedRms: Double = computeRms(samples, count),
     ) {
         if (count <= 0) return
-        if (precomputedRms in 0.0045..0.080) {
-            val gain = if (precomputedRms < 0.015) 1.65f else 1.45f
+        if (precomputedRms in 0.0038..0.080) {
+            val gain = when {
+                precomputedRms < 0.009 -> 2.35f
+                precomputedRms < 0.018 -> 1.85f
+                else -> 1.45f
+            }
             for (i in 0 until count) {
-                val boosted = (samples[i] * gain).toInt().coerceIn(-32767, 32767)
+                val boosted = (samples[i] * gain).toInt().coerceIn(-31500, 31500)
                 samples[i] = boosted.toShort()
             }
-        } else if (precomputedRms < 0.0028) {
+        } else if (precomputedRms < 0.0025) {
             for (i in 0 until count) {
                 samples[i] = (samples[i] * 0.35f).toInt().toShort()
             }
@@ -896,12 +988,16 @@ object SenseVoiceAsrEngine {
     }
 
     fun stopMicCapture() {
+        // Cancel immediately while keeping lastActiveOrStoppingMicJob non-null so any subsequent
+        // hot engine switch awaits cancelAndJoin() + micSessionMutex until AudioRecord.release() completes!
         micJob?.cancel()
         micJob = null
     }
 
     fun release() {
         stopMicCapture()
+        lastActiveOrStoppingMicJob?.cancel()
+        lastActiveOrStoppingMicJob = null
         onlineRecognizer?.release()
         onlineRecognizer = null
         offlineRecognizer?.release()

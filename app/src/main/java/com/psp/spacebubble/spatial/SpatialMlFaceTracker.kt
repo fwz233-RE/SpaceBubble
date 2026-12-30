@@ -264,6 +264,11 @@ class SpatialMlFaceTracker(
         generation++
         workerJob?.cancel()
         workerJob = null
+        _trackState.value = LiveFaceTrackFrame(
+            phase = SpatialMlTrackerPhase.IDLE,
+            hasFaceLock = false,
+            statusMessage = "SpatialML 已暂停",
+        )
     }
 
     private suspend fun runSupervisorWithAutoHeal(gen: Long) {

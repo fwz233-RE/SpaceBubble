@@ -150,21 +150,28 @@ fun detectUtteranceLangCode(
             ch in 'a'..'z' || ch in 'A'..'Z' || code in 0x00C0..0x024F -> latin++
         }
     }
+    val fb = fallbackLangCode.lowercase(Locale.US).ifBlank { "en" }
     return when {
         kana >= 1 -> "ja"
         hangul >= 1 -> "ko"
+        fb == "ja" && hanzi in 1..8 && latin == 0 && !hasChineseSpecificMarker(text) -> "ja"
         hanzi >= 1 && latin == 0 -> "zh"
         hanzi >= 2 && hanzi >= latin / 2 -> "zh"
         latin >= 2 && hanzi == 0 -> {
-            val fb = fallbackLangCode.lowercase(Locale.US)
             if (fb in setOf("en", "fr", "de", "es")) fb else "en"
         }
-        else -> fallbackLangCode.lowercase(Locale.US).ifBlank { "en" }
+        else -> fb
     }
 }
 
 private const val CHINESE_GRAMMAR_AND_SIMPLIFIED_MARKERS =
-    "的了是在我有你他她它这那不吗呢吧啊就都和与要把被让给对说看听想能会好很真太请您谢咱啥咋们个没也还听见现发开关闭动语译试测网络连麦头显镜设记点选切刚已从向着过哦嗯哈谁哪怎什为因所虽但而且或并更最别甭明白收到稍等继续可以已经还是"
+    "的了是在我有你他她它这那不吗呢吧啊就都把被让给对说看听想很太请您谢咱啥咋们个没也还见现发开关闭动语译试测网络连头显镜设记选刚已从着过哦嗯哈谁哪怎什为因虽但而且并更别甭"
+
+private const val SIMPLIFIED_ONLY_HANZI =
+    "车东门问间买书长时电话认识产严业飞风气习乡亚亲亿仅众优伟传伤侧债倾儿兰兴养冈军农冲决况净凉减凤凭凯击划刘则创删剂剑剧劝办务劳势勋华协单卖卫历厉压厌厕厢厦厨县双变叠叹吃吓吵咖响唤唱"
+
+private fun hasChineseSpecificMarker(text: String): Boolean =
+    text.any { it in CHINESE_GRAMMAR_AND_SIMPLIFIED_MARKERS || it in SIMPLIFIED_ONLY_HANZI }
 
 private val PLACEHOLDER_TRANSLATION_PREFIXES = listOf(
     "边说边识中",
@@ -246,9 +253,10 @@ fun shouldFilterOwnVoiceForLockedDirection(
     return when (direction) {
         TranslationDirection.FOREIGN_TO_ZH -> {
             // Locked to Foreign -> Chinese: filter out wearer's own Chinese speech (including Chinese mixed with English terms)
+            // while protecting pure-Kanji Japanese nouns/phrases (e.g. "東京大学", "会議室", "電話番号")
             if (foreignLang == ForeignLanguage.JAPANESE) {
                 kana == 0 && hangul == 0 && hanzi >= 1 &&
-                    (latin >= 1 || hanzi >= 4 || clean.any { it in CHINESE_GRAMMAR_AND_SIMPLIFIED_MARKERS })
+                    (latin >= 1 || hanzi >= 9 || hasChineseSpecificMarker(clean))
             } else {
                 // Non-Japanese foreign languages (EN/KO/FR/DE/ES) never contain Chinese Hanzi in genuine foreign speech
                 hanzi >= 1 && kana == 0 && hangul == 0
@@ -369,6 +377,7 @@ data class BubbleMessage(
     val directionLabel: String = speaker.directionTag,
     val hasRealTranslation: Boolean = !isPlaceholderTranslationText(translatedText),
     val firstRealTranslationAtMs: Long = 0L,
+    val shownOnBubbleAtMs: Long = 0L,
     val completedAtMs: Long = 0L,
 )
 
@@ -416,6 +425,7 @@ data class SpaceBubbleUiState(
     val liveFaceConfidence: Float = 0f,
     val permissionRetryNonce: Int = 0,
     val worldAnchorResetNonce: Int = 0,
+    val micToggleRequestNonce: Int = 0,
     val asrModelReady: Boolean = false,
     val asrStatusNote: String = "Zipformer 流式模型检测中",
     val offlineNmtInstalledTiers: Set<OfflineNmtTier> = emptySet(),
@@ -447,6 +457,10 @@ data class SpaceBubbleUiState(
 
 object SpaceBubbleStore {
     const val MIN_READABLE_HOLD_MS = 1_450L
+    const val QUEUED_READABLE_HOLD_MS = 1_150L
+    const val POST_STREAM_READABLE_HOLD_MS = 1_000L
+    const val POST_STREAM_BACKLOG_HOLD_MS = 800L
+    private const val MAX_ACTIVE_STREAM_PIN_MS = 3_200L
 
     internal var clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
@@ -495,6 +509,35 @@ object SpaceBubbleStore {
 
     fun requestTrackerRetry() {
         _state.update { it.copy(permissionRetryNonce = it.permissionRetryNonce + 1) }
+    }
+
+    fun requestMicToggle() {
+        _state.update { it.copy(micToggleRequestNonce = it.micToggleRequestNonce + 1) }
+    }
+
+    /**
+     * Purges any orphaned placeholder-only cards ("翻译中…" / "边说边识中…" / "实时同传中…") whose IDs
+     * are in [orphanIds] so switching engines or handling a socket drop never leaves dead cards in history.
+     */
+    fun discardOrphanedPlaceholders(orphanIds: Collection<Long>) {
+        if (orphanIds.isEmpty()) return
+        val idSet = orphanIds.toSet()
+        _state.update { current ->
+            val remaining = current.history.filterNot { it.id in idSet && !it.hasRealTranslation }
+            val activeStillValid = current.activeBubble?.let { act ->
+                act.id !in idSet || act.hasRealTranslation
+            } ?: true
+            val nextActive = if (activeStillValid) {
+                current.activeBubble
+            } else {
+                remaining.firstOrNull { it.hasRealTranslation } ?: remaining.firstOrNull()
+            }
+            current.copy(
+                activeBubble = nextActive,
+                liveNextOriginal = "",
+                history = remaining,
+            )
+        }
     }
 
     fun setAsrStatus(ready: Boolean, note: String) {
@@ -667,6 +710,9 @@ object SpaceBubbleStore {
         _state.update { it.copy(consoleWindowOpen = open) }
     }
 
+    private fun isActivelyTranslatingPlaceholder(msg: BubbleMessage): Boolean =
+        msg.isStreaming && msg.translatedText.trim().startsWith("翻译中")
+
     fun setListeningMic(listening: Boolean, banner: String? = null) {
         _state.update { current ->
             if (listening) {
@@ -676,12 +722,16 @@ object SpaceBubbleStore {
                     statusBanner = banner ?: current.statusBanner,
                 )
             } else {
-                // Clean up any unfinished ASR-only placeholder ("实时同传中…" / "边说边识中…") so the 3D bubble
-                // never freezes in space on a half-spoken placeholder after the user stops listening.
-                val cleanHistory = current.history.filter { it.hasRealTranslation }
+                // Clean up uncommitted ASR-only placeholders ("实时同传中…" / "边说边识中…") while preserving
+                // any final sentence already dispatched to NMT ("翻译中…") right before tapping Stop!
+                val cleanHistory = current.history.filter {
+                    it.hasRealTranslation || isActivelyTranslatingPlaceholder(it)
+                }
                 val cleanActive = when {
-                    current.activeBubble?.hasRealTranslation == true -> current.activeBubble
-                    else -> cleanHistory.firstOrNull()
+                    current.activeBubble?.let {
+                        it.hasRealTranslation || isActivelyTranslatingPlaceholder(it)
+                    } == true -> current.activeBubble
+                    else -> cleanHistory.firstOrNull { it.hasRealTranslation } ?: cleanHistory.firstOrNull()
                 }
                 current.copy(
                     isListeningMic = false,
@@ -702,43 +752,97 @@ object SpaceBubbleStore {
         _state.update { it.copy(apiSettings = transform(it.apiSettings)) }
     }
 
-    private fun remainingHoldMs(active: BubbleMessage?, nowMs: Long): Long {
+    /**
+     * Merges asynchronously fetched contest trial API keys without overwriting any language,
+     * direction, ASR source, or offline tier the user may have changed while HTTP was in flight.
+     */
+    fun mergeTrialKeysPreservingUserChoices(fetched: ApiSettings): ApiSettings {
+        var merged = fetched
+        _state.update { current ->
+            val cur = current.apiSettings
+            merged = cur.copy(
+                deepSeekApiKey = fetched.deepSeekApiKey.ifEmpty { cur.deepSeekApiKey },
+                deepSeekModel = fetched.deepSeekModel.ifEmpty { cur.deepSeekModel },
+                doubaoApiKey = fetched.doubaoApiKey.ifEmpty { cur.doubaoApiKey },
+                doubaoModel = fetched.doubaoModel.ifEmpty { cur.doubaoModel },
+            )
+            current.copy(apiSettings = merged)
+        }
+        return merged
+    }
+
+    private fun remainingHoldMs(
+        active: BubbleMessage?,
+        nowMs: Long,
+        hasBacklog: Boolean = false,
+    ): Long {
         if (active == null || !active.hasRealTranslation) return 0L
-        val anchorMs = when {
+        val shownAnchor = when {
+            active.shownOnBubbleAtMs > 0L -> active.shownOnBubbleAtMs
             active.firstRealTranslationAtMs > 0L -> active.firstRealTranslationAtMs
             active.completedAtMs > 0L -> active.completedAtMs
             else -> return 0L
         }
-        val elapsed = (nowMs - anchorMs).coerceAtLeast(0L)
-        return (MIN_READABLE_HOLD_MS - elapsed).coerceAtLeast(0L)
+        val targetHoldMs = if (hasBacklog) QUEUED_READABLE_HOLD_MS else MIN_READABLE_HOLD_MS
+        val postStreamHoldMs = if (hasBacklog) POST_STREAM_BACKLOG_HOLD_MS else POST_STREAM_READABLE_HOLD_MS
+        val shownElapsed = (nowMs - shownAnchor).coerceAtLeast(0L)
+        val remainFromShown = (targetHoldMs - shownElapsed).coerceAtLeast(0L)
+
+        // Never yank an actively streaming long sentence off screen mid-sentence, and guarantee at least
+        // postStreamHoldMs of reading time AFTER its final streamed token finishes landing!
+        if (active.isStreaming && shownElapsed < MAX_ACTIVE_STREAM_PIN_MS) {
+            return maxOf(remainFromShown, postStreamHoldMs)
+        }
+        val doneAnchor = maxOf(shownAnchor, active.completedAtMs)
+        val remainFromDone = (postStreamHoldMs - (nowMs - doneAnchor).coerceAtLeast(0L)).coerceAtLeast(0L)
+        return maxOf(remainFromShown, remainFromDone)
     }
 
     fun remainingHoldMsForPending(): Long {
         val current = _state.value
         val curActive = current.activeBubble ?: return 0L
-        val newestReal = current.history.firstOrNull { it.hasRealTranslation } ?: return 0L
-        if (newestReal.id <= curActive.id) return 0L
-        return remainingHoldMs(curActive, clockMs())
+        val pendingCount = current.history.count { it.hasRealTranslation && it.id > curActive.id }
+        if (pendingCount == 0) return 0L
+        return remainingHoldMs(curActive, clockMs(), hasBacklog = pendingCount >= 2)
     }
 
     fun promotePendingBubbleIfReady(): Boolean {
         var promoted = false
         _state.update { current ->
+            val now = clockMs()
             val curActive = current.activeBubble
-            val newestReal = current.history.firstOrNull { it.hasRealTranslation }
-                ?: return@update current
-            if (curActive != null && newestReal.id <= curActive.id) {
+            val pendingReal = current.history.filter {
+                it.hasRealTranslation && (curActive == null || it.id > curActive.id)
+            }
+            if (pendingReal.isEmpty()) {
                 return@update current
             }
-            if (remainingHoldMs(curActive, clockMs()) > 0L) {
+            if (remainingHoldMs(curActive, now, hasBacklog = pendingReal.size >= 2) > 0L) {
                 return@update current
+            }
+            // Promote in strict FIFO order (oldest pending sentence first) and stamp shownOnBubbleAtMs = now
+            // so every queued sentence gets its full on-screen reading window and zero sentences are skipped!
+            val nextToShow = pendingReal.last()
+            val stampedNext = if (nextToShow.shownOnBubbleAtMs > 0L) {
+                nextToShow
+            } else {
+                nextToShow.copy(shownOnBubbleAtMs = now)
+            }
+            val updatedHistory = current.history.map {
+                if (it.id == stampedNext.id) stampedNext else it
+            }
+            val newerItem = updatedHistory.firstOrNull { it.id > stampedNext.id }
+            val previewStrip = when {
+                newerItem == null -> ""
+                newerItem.hasRealTranslation -> "${newerItem.originalText} → ${newerItem.translatedText}"
+                else -> newerItem.originalText
             }
             promoted = true
-            val newerPreTranslation = current.history.firstOrNull { it.id > newestReal.id && !it.hasRealTranslation }
             current.copy(
-                activeSpeaker = newestReal.speaker,
-                activeBubble = newestReal,
-                liveNextOriginal = newerPreTranslation?.originalText.orEmpty(),
+                activeSpeaker = stampedNext.speaker,
+                activeBubble = stampedNext,
+                liveNextOriginal = previewStrip,
+                history = updatedHistory,
             )
         }
         return promoted
@@ -779,17 +883,22 @@ object SpaceBubbleStore {
             directionLabel = directionLabel ?: defaultDir,
             hasRealTranslation = real,
             firstRealTranslationAtMs = if (real) now else 0L,
+            shownOnBubbleAtMs = 0L,
             completedAtMs = if (real && !isStreaming) now else 0L,
         )
         _state.update { current ->
             val curActive = current.activeBubble
-            val updatedHistory = (listOf(msg) + current.history).take(30)
+            val pendingBeforePush = current.history.count {
+                it.hasRealTranslation && (curActive == null || it.id > curActive.id)
+            }
+            val hasBacklog = (pendingBeforePush + if (real) 1 else 0) >= 2
             // Never let an ASR-only / placeholder turn ("边说边识中…") or sub-1.45s burst wipe out a pinned real translation!
             val keepCurrentPinned = curActive != null &&
                 curActive.hasRealTranslation &&
-                (!real || remainingHoldMs(curActive, now) > 0L)
+                (!real || remainingHoldMs(curActive, now, hasBacklog = hasBacklog) > 0L)
 
             if (keepCurrentPinned) {
+                val updatedHistory = (listOf(msg) + current.history).take(30)
                 val previewStrip = if (real) {
                     "${msg.originalText} → ${msg.translatedText}"
                 } else {
@@ -802,10 +911,33 @@ object SpaceBubbleStore {
                     statusBanner = if (real) "${msg.roleLabel}已翻译 · ${latencyMs}ms ($engineLabel)" else "正在听译下一句…",
                 )
             } else {
+                val baseHistory = (listOf(msg) + current.history).take(30)
+                // If earlier completed sentences were already waiting behind curActive, show the oldest pending one first!
+                val candidate = if (real) {
+                    baseHistory.lastOrNull {
+                        it.hasRealTranslation && (curActive == null || it.id > curActive.id)
+                    } ?: msg
+                } else {
+                    msg
+                }
+                val stampedActive = if (candidate.hasRealTranslation && candidate.shownOnBubbleAtMs == 0L) {
+                    candidate.copy(shownOnBubbleAtMs = now)
+                } else {
+                    candidate
+                }
+                val updatedHistory = baseHistory.map {
+                    if (it.id == stampedActive.id) stampedActive else it
+                }
+                val newerItem = updatedHistory.firstOrNull { it.id > stampedActive.id }
+                val previewStrip = when {
+                    newerItem == null -> ""
+                    newerItem.hasRealTranslation -> "${newerItem.originalText} → ${newerItem.translatedText}"
+                    else -> newerItem.originalText
+                }
                 current.copy(
-                    activeSpeaker = speaker,
-                    activeBubble = msg,
-                    liveNextOriginal = "",
+                    activeSpeaker = stampedActive.speaker,
+                    activeBubble = stampedActive,
+                    liveNextOriginal = previewStrip,
                     isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
                     history = updatedHistory,
                     statusBanner = "${msg.roleLabel}已翻译 · ${latencyMs}ms ($engineLabel)",
@@ -837,7 +969,8 @@ object SpaceBubbleStore {
         val now = clockMs()
         val nowReal = !isPlaceholderTranslationText(translatedText)
         _state.update { current ->
-            val updatedHistory = current.history.map { msg ->
+            val curActive = current.activeBubble
+            val baseHistory = current.history.map { msg ->
                 if (msg.id == id) {
                     val hasReal = msg.hasRealTranslation || nowReal
                     val finalTranslation = if (nowReal) {
@@ -847,6 +980,7 @@ object SpaceBubbleStore {
                     } else {
                         translatedText
                     }
+                    val onBubbleNow = curActive != null && curActive.id == id
                     msg.copy(
                         speaker = speaker ?: msg.speaker,
                         originalText = originalText ?: msg.originalText,
@@ -862,6 +996,11 @@ object SpaceBubbleStore {
                             nowReal -> now
                             else -> 0L
                         },
+                        shownOnBubbleAtMs = when {
+                            msg.shownOnBubbleAtMs > 0L -> msg.shownOnBubbleAtMs
+                            onBubbleNow && hasReal -> now
+                            else -> 0L
+                        },
                         completedAtMs = when {
                             msg.completedAtMs > 0L -> msg.completedAtMs
                             !isStreaming && hasReal -> now
@@ -873,8 +1012,7 @@ object SpaceBubbleStore {
                 }
             }
 
-            val targetMsg = updatedHistory.firstOrNull { it.id == id } ?: return@update current
-            val curActive = current.activeBubble
+            val targetMsg = baseHistory.firstOrNull { it.id == id } ?: return@update current
 
             when {
                 curActive != null && curActive.id == id -> {
@@ -882,15 +1020,19 @@ object SpaceBubbleStore {
                         activeSpeaker = targetMsg.speaker,
                         activeBubble = targetMsg,
                         isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
-                        history = updatedHistory,
+                        history = baseHistory,
                         statusBanner = if (isStreaming) "流式翻译中… (${latencyMs}ms)" else "翻译完成 · ${latencyMs}ms ($engineLabel)",
                     )
                 }
 
                 curActive == null || id > curActive.id -> {
+                    val pendingReal = baseHistory.filter {
+                        it.hasRealTranslation && (curActive == null || it.id > curActive.id)
+                    }
                     val keepPinned = curActive != null &&
                         curActive.hasRealTranslation &&
-                        (!targetMsg.hasRealTranslation || remainingHoldMs(curActive, now) > 0L)
+                        (!targetMsg.hasRealTranslation ||
+                            remainingHoldMs(curActive, now, hasBacklog = pendingReal.size >= 2) > 0L)
 
                     if (keepPinned) {
                         val strip = if (targetMsg.hasRealTranslation) {
@@ -901,14 +1043,29 @@ object SpaceBubbleStore {
                         current.copy(
                             liveNextOriginal = strip,
                             isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
-                            history = updatedHistory,
+                            history = baseHistory,
                             statusBanner = if (isStreaming) "正在同传下一句… (${latencyMs}ms)" else "新译文已就绪 · ${latencyMs}ms",
                         )
                     } else {
+                        val candidate = pendingReal.lastOrNull() ?: targetMsg
+                        val stampedActive = if (candidate.hasRealTranslation && candidate.shownOnBubbleAtMs == 0L) {
+                            candidate.copy(shownOnBubbleAtMs = now)
+                        } else {
+                            candidate
+                        }
+                        val updatedHistory = baseHistory.map {
+                            if (it.id == stampedActive.id) stampedActive else it
+                        }
+                        val newerItem = updatedHistory.firstOrNull { it.id > stampedActive.id }
+                        val previewStrip = when {
+                            newerItem == null -> ""
+                            newerItem.hasRealTranslation -> "${newerItem.originalText} → ${newerItem.translatedText}"
+                            else -> newerItem.originalText
+                        }
                         current.copy(
-                            activeSpeaker = targetMsg.speaker,
-                            activeBubble = targetMsg,
-                            liveNextOriginal = "",
+                            activeSpeaker = stampedActive.speaker,
+                            activeBubble = stampedActive,
+                            liveNextOriginal = previewStrip,
                             isBubbleDismissed = if (unhideIfDismissed) false else current.isBubbleDismissed,
                             history = updatedHistory,
                             statusBanner = if (isStreaming) "流式翻译中… (${latencyMs}ms)" else "翻译完成 · ${latencyMs}ms ($engineLabel)",
@@ -918,7 +1075,7 @@ object SpaceBubbleStore {
 
                 else -> {
                     current.copy(
-                        history = updatedHistory,
+                        history = baseHistory,
                     )
                 }
             }
