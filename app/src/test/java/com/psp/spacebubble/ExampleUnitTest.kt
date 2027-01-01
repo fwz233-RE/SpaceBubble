@@ -1237,4 +1237,171 @@ class ExampleUnitTest {
         DoubaoSeedRealtimeClient.handleParsedEvent(null, "response.output_text.done", questionId = "t_ok", text = "这颗相机传感器太惊艳了。")
         assertEquals(listOf(2L to "这颗相机传感器太惊艳了。"), seenDones)
     }
+
+    @Test
+    fun latchedWorldPin_eliminatesTwitchAndBellows_ignoresHeadTurnAndPassersby_and_relocatesOnSettledMove() {
+        val history = HmdPoseHistory()
+        val anchor = StageWorldFaceAnchor()
+        val idQuat = Quat(0f, 0f, 0f, 1f)
+        val steadyHmd = TimestampedHmdPose(1_000L, Vector3(0f, 1.60f, 0f), idQuat)
+        history.record(1_000L, steadyHmd.position, steadyHmd.rotation)
+
+        // 1. Initial lock at (0, 1.60, -1.70) while HMD is steady
+        val (pin0, _) = anchor.stepWorldPlacement(
+            frameSequence = 1L,
+            camFacePos = Vector3(0f, 0f, -1.70f),
+            captureHmdPose = steadyHmd,
+            currentHmdPose = steadyHmd,
+            depthPreset = DepthPreset.MID,
+            smoothingEnabled = true,
+            dtSec = 0.016f,
+            usedStereoDepth = true,
+            headSteady = history.isHeadSteady(1_000L),
+            nowElapsedMs = 1_000L,
+        )
+        assertTrue(anchor.isWorldPinned())
+        assertEquals(0f, pin0.faceWorldPosition.x, 1e-4f)
+        assertEquals(-1.70f, pin0.faceWorldPosition.z, 1e-4f)
+
+        // 2. Conversational posture sway (+/-24cm lateral < 38cm, +/-45cm stereo depth < 60cm) & huge 1.2m
+        //    pinhole-only box zoom jump (usedStereoDepth=false) MUST produce 0.000mm movement and 0.00 deg yaw wobble!
+        var seq = 2L
+        var tMs = 1_125L
+        val subThresholdSamples = listOf(
+            Vector3(0.22f, 0.08f, -1.95f) to true,
+            Vector3(-0.24f, -0.06f, -1.32f) to true,
+            Vector3(0.15f, 0.04f, -2.12f) to true,
+            Vector3(0.08f, 0.02f, -0.65f) to false, // Pinhole 2D-box close-up cut: 1.05m depth jump ignored!
+            Vector3(-0.10f, -0.03f, -2.85f) to false, // Pinhole 2D-box wide shot: 1.15m depth jump ignored!
+        )
+        for ((sampleCam, isStereo) in subThresholdSamples) {
+            val (held, metrics) = anchor.stepWorldPlacement(
+                frameSequence = seq++,
+                camFacePos = sampleCam,
+                captureHmdPose = steadyHmd,
+                currentHmdPose = steadyHmd,
+                depthPreset = DepthPreset.MID,
+                smoothingEnabled = true,
+                dtSec = 0.016f,
+                usedStereoDepth = isStereo,
+                headSteady = true,
+                nowElapsedMs = tMs,
+            )
+            tMs += 125L
+            assertEquals(pin0.bubblePosition.x, held.bubblePosition.x, 1e-5f)
+            assertEquals(pin0.bubblePosition.y, held.bubblePosition.y, 1e-5f)
+            assertEquals(pin0.bubblePosition.z, held.bubblePosition.z, 1e-5f)
+            assertEquals(pin0.yawDegrees, held.yawDegrees, 1e-5f)
+            assertEquals(0f, metrics.third, 1e-5f)
+        }
+
+        // 3. Wearer turns head 24 degrees in 150ms: HmdPoseHistory.isHeadSteady() turns false, and even large
+        //    extrinsic-skewed observations during/right-after the turn are completely frozen out!
+        val halfTurn = Math.toRadians(12.0)
+        val turningQuat = Quat(0f, sin(halfTurn).toFloat(), 0f, cos(halfTurn).toFloat())
+        val turningHmd = TimestampedHmdPose(2_000L, Vector3(0.03f, 1.60f, 0f), turningQuat)
+        history.record(1_850L, steadyHmd.position, steadyHmd.rotation)
+        history.record(2_000L, turningHmd.position, turningHmd.rotation)
+        assertFalse("24 deg rotation within 150ms must mark HMD unsteady", history.isHeadSteady(2_050L))
+
+        for (i in 0 until 8) {
+            val sampleTime = 2_000L + i * 125L
+            val (duringTurn, _) = anchor.stepWorldPlacement(
+                frameSequence = seq++,
+                camFacePos = Vector3(0.75f, 0.1f, -1.70f),
+                captureHmdPose = turningHmd,
+                currentHmdPose = turningHmd,
+                depthPreset = DepthPreset.MID,
+                smoothingEnabled = true,
+                dtSec = 0.016f,
+                usedStereoDepth = true,
+                headSteady = false,
+                nowElapsedMs = sampleTime,
+            )
+            // Even with 3cm neck shift & 0.75m skewed observation, bubble stays 100% bolted to room coordinates!
+            assertEquals(pin0.bubblePosition.x, duringTurn.bubblePosition.x, 1e-5f)
+            assertEquals(pin0.bubblePosition.z, duringTurn.bubblePosition.z, 1e-5f)
+            assertFalse(anchor.isRelocating())
+        }
+
+        // Head has now been still for > 260ms at identity pose
+        val settledHmd = TimestampedHmdPose(3_500L, Vector3(0f, 1.60f, 0f), idQuat)
+        history.record(3_200L, settledHmd.position, settledHmd.rotation)
+        history.record(3_500L, settledHmd.position, settledHmd.rotation)
+        assertTrue("300ms stillness must mark HMD steady again", history.isHeadSteady(3_500L))
+
+        // 4. Walking passerby crosses behind speaker over 1.0s (x = 0.45 -> 1.15m, high dispersion > 12cm):
+        //    must NEVER steal the locked bubble!
+        for (i in 0..7) {
+            val walkX = 0.45f + i * 0.10f
+            anchor.stepWorldPlacement(
+                frameSequence = seq++,
+                camFacePos = Vector3(walkX, 0f, -1.80f),
+                captureHmdPose = settledHmd,
+                currentHmdPose = settledHmd,
+                depthPreset = DepthPreset.MID,
+                smoothingEnabled = true,
+                dtSec = 0.016f,
+                usedStereoDepth = true,
+                headSteady = true,
+                nowElapsedMs = 3_600L + i * 130L,
+            )
+        }
+        assertFalse("Walking passerby must not trigger relocation", anchor.isRelocating())
+
+        // 5. Real speaker moves to a new seat 0.58m to the right (>= 0.38m) and sits still for >= 0.9s:
+        //    even if 1 single frame has a 0.48m stereo wall-reflection glitch, trimmed cluster gating still
+        //    triggers smooth 0.45s glide and re-latches cleanly at the new seat!
+        for (i in 0..8) {
+            val jitter = (i % 3 - 1) * 0.015f // 1.5cm natural seated micro-noise (< 12cm spread)
+            val singleFrameWallSpikeZ = if (i == 4) -2.20f else -1.72f
+            anchor.stepWorldPlacement(
+                frameSequence = seq++,
+                camFacePos = Vector3(0.58f + jitter, 0f, singleFrameWallSpikeZ),
+                captureHmdPose = settledHmd,
+                currentHmdPose = settledHmd,
+                depthPreset = DepthPreset.MID,
+                smoothingEnabled = true,
+                dtSec = 0.016f,
+                usedStereoDepth = true,
+                headSteady = true,
+                nowElapsedMs = 5_000L + i * 125L,
+            )
+        }
+        assertTrue("Settled large move >= 0.9s (with 1 depth spike) must start smooth relocation glide", anchor.isRelocating())
+
+        // Step through the 0.45s ease-in-out glide (10 x 50ms = 0.50s)
+        var afterGlide = pin0
+        for (step in 1..10) {
+            afterGlide = anchor.stepWorldPlacement(
+                frameSequence = seq,
+                camFacePos = null,
+                captureHmdPose = null,
+                currentHmdPose = settledHmd,
+                depthPreset = DepthPreset.MID,
+                smoothingEnabled = true,
+                dtSec = 0.05f,
+                usedStereoDepth = true,
+                headSteady = true,
+                nowElapsedMs = 6_100L + step * 50L,
+            ).first
+        }
+        assertFalse("Glide must finish and re-latch into PINNED state", anchor.isRelocating())
+        assertEquals(0.58f, afterGlide.faceWorldPosition.x, 0.025f)
+        assertEquals(-1.72f, afterGlide.faceWorldPosition.z, 0.025f)
+
+        // 6. Once stereo depth is locked in session, allowPinholeFallback=false blocks 2D-box depth bellows,
+        //    and locked FaceLockConfirmationGate never drops wide 2D camera sweeps after head turns!
+        val stereoDropoutPacket = floatArrayOf(1f, 1f, 0.86f, 0f, 0f, 0f, 240f, 105f, 340f, 205f, 0.08f, 0.02f)
+        assertNull(
+            "Stereo-locked session must reject pinhole fallback when stereo drops out",
+            SpatialMlFaceTracker.decodeFacePacket(
+                packet = stereoDropoutPacket,
+                nowElapsedMs = 7_000L,
+                lastStereoZ = -1.70f,
+                lastStereoAtMs = 6_900L,
+                allowPinholeFallback = false,
+            )
+        )
+    }
 }

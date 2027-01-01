@@ -105,7 +105,7 @@ fun ControlDockPanel(
                 state.trackerPhase == SpatialMlTrackerPhase.PERMISSION_DENIED ||
                 state.trackerPhase == SpatialMlTrackerPhase.UNAVAILABLE_FALLBACK
             val trackLabel = when {
-                state.liveFaceLocked -> "已锁人头"
+                state.liveFaceLocked -> "已锁锚点"
                 !state.cameraPermissionGranted -> "点此授相机"
                 state.trackerPhase == SpatialMlTrackerPhase.PERMISSION_DENIED -> "权限受限"
                 state.trackerPhase == SpatialMlTrackerPhase.UNAVAILABLE_FALLBACK -> "点此重连追踪"

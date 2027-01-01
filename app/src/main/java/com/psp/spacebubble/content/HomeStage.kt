@@ -1676,13 +1676,23 @@ fun HomeStage() {
         }
     }
 
-    // Reset world-space fallback bubble anchor whenever user explicitly requests reset or changes depth before first face lock
-    LaunchedEffect(state.worldAnchorResetNonce) {
-        if (state.worldAnchorResetNonce > 0) {
+    // Reset world-space fallback bubble anchor whenever user explicitly requests reset or taps dock re-anchor
+    LaunchedEffect(state.worldAnchorResetNonce, state.facePinReacquireNonce) {
+        if (state.worldAnchorResetNonce > 0 || state.facePinReacquireNonce > 0) {
             worldFaceAnchor.resetToFrontOfViewer(
                 viewerPose = hmdPoseHistory.latest(),
                 depthMeters = state.depthPreset.zMeters,
                 currentSequence = faceTracker.trackState.value.sequence,
+            )
+            faceTracker.notifyWorldAnchorReset()
+            val perms = SpatialPermissionHelper.snapshot(context)
+            SpaceBubbleStore.updatePermissionAndTracker(
+                cameraGranted = perms.cameraGranted,
+                spatialDataGranted = perms.spatialDataGranted,
+                trackingSource = if (state.isEmulator) TrackingSource.EMULATOR_SIM else TrackingSource.SPATIAL_ML_NPU,
+                liveFaceLocked = false,
+                confidence = 0f,
+                note = "正在对准当前视线重新寻人锁定…",
             )
         }
     }
@@ -1823,9 +1833,11 @@ fun HomeStage() {
         }
     }
 
-    // Observe SpatialML tracker phase changes into SpaceBubbleStore
+    // Observe SpatialML tracker phase changes into SpaceBubbleStore (throttled while pinned so UI never flickers or over-recomposes)
     LaunchedEffect(faceTracker) {
+        var lastPublishedUiMs = 0L
         faceTracker.trackState.collect { frame ->
+            val nowMs = SystemClock.elapsedRealtime()
             val perms = SpatialPermissionHelper.snapshot(context)
             val usingRealNpu = frame.phase == SpatialMlTrackerPhase.TRACKING_FACE_LOCKED ||
                 frame.phase == SpatialMlTrackerPhase.RUNNING_SEARCHING ||
@@ -1835,16 +1847,31 @@ fun HomeStage() {
                 usingRealNpu -> TrackingSource.SPATIAL_ML_NPU
                 else -> TrackingSource.HEADSET_WORLD_STANDBY
             }
-            SpaceBubbleStore.updatePermissionAndTracker(
-                cameraGranted = perms.cameraGranted,
-                spatialDataGranted = perms.spatialDataGranted,
-                trackingSource = resolvedSource,
-                liveFaceLocked = frame.hasFaceLock,
-                confidence = frame.confidence,
-                note = frame.statusMessage,
-                trackerPhase = frame.phase,
-                executedFrames = frame.executedFrames,
-            )
+            // Anchor lock state is owned by the persistent 3D world pin, except when permissions or NPU enter an error state
+            val isErrorOrDenied = !perms.cameraGranted ||
+                frame.phase == SpatialMlTrackerPhase.PERMISSION_DENIED ||
+                frame.phase == SpatialMlTrackerPhase.UNAVAILABLE_FALLBACK
+            val pinnedNow = worldFaceAnchor.isWorldPinned() && !isErrorOrDenied
+            val cur = SpaceBubbleStore.state.value
+            val keyStateChanged = cur.liveFaceLocked != pinnedNow ||
+                cur.trackerPhase != frame.phase ||
+                cur.cameraPermissionGranted != perms.cameraGranted ||
+                cur.spatialDataPermissionGranted != perms.spatialDataGranted ||
+                cur.trackingSource != resolvedSource ||
+                cur.spatialMlStatusNote != frame.statusMessage
+            if (keyStateChanged || (nowMs - lastPublishedUiMs) >= 1_500L) {
+                lastPublishedUiMs = nowMs
+                SpaceBubbleStore.updatePermissionAndTracker(
+                    cameraGranted = perms.cameraGranted,
+                    spatialDataGranted = perms.spatialDataGranted,
+                    trackingSource = resolvedSource,
+                    liveFaceLocked = pinnedNow,
+                    confidence = if (pinnedNow) maxOf(frame.confidence, cur.liveFaceConfidence) else 0f,
+                    note = frame.statusMessage,
+                    trackerPhase = frame.phase,
+                    executedFrames = frame.executedFrames,
+                )
+            }
         }
     }
 
@@ -2075,6 +2102,9 @@ fun HomeStage() {
                     }
                 }
 
+                val nowElapsedMs = SystemClock.elapsedRealtime()
+                val headSteady = hmdPoseHistory.isHeadSteady(nowElapsedMs)
+                val wasPinned = worldFaceAnchor.isWorldPinned()
                 val (placement, jitterMetrics) = worldFaceAnchor.stepWorldPlacement(
                     frameSequence = liveFace.sequence,
                     camFacePos = liveCamPos,
@@ -2083,7 +2113,25 @@ fun HomeStage() {
                     depthPreset = snapshot.depthPreset,
                     smoothingEnabled = snapshot.smoothingEnabled,
                     dtSec = dtSec,
+                    usedStereoDepth = liveFace.usedStereoDepth,
+                    headSteady = headSteady,
+                    nowElapsedMs = nowElapsedMs,
                 )
+                val nowPinned = worldFaceAnchor.isWorldPinned()
+                if (nowPinned != wasPinned) {
+                    faceTracker.setWorldAnchorPinned(nowPinned)
+                    val perms = SpatialPermissionHelper.snapshot(context)
+                    SpaceBubbleStore.updatePermissionAndTracker(
+                        cameraGranted = perms.cameraGranted,
+                        spatialDataGranted = perms.spatialDataGranted,
+                        trackingSource = TrackingSource.SPATIAL_ML_NPU,
+                        liveFaceLocked = nowPinned,
+                        confidence = liveFace.confidence,
+                        note = if (nowPinned) "已钉死空间锚点 · 自由转头零抖动（大位移自动平滑搬家）" else liveFace.statusMessage,
+                        trackerPhase = if (nowPinned) SpatialMlTrackerPhase.TRACKING_FACE_LOCKED else liveFace.phase,
+                        executedFrames = liveFace.executedFrames,
+                    )
+                }
 
                 owner.bubblePanelEntity?.components?.get(TransformComponent::class.java)?.apply {
                     setPosition(placement.bubblePosition)
@@ -2340,15 +2388,27 @@ fun HomeStage() {
                     onRetryTracking = {
                         val prompted = SpatialPermissionHelper.requestMissingPermissions(context, includeAudio = true)
                         val snapPerms = SpatialPermissionHelper.snapshot(context)
-                        if (snapPerms.readbackReady) {
-                            faceTracker.start(isEmulator = false, forceRestart = true)
-                            SpaceBubbleStore.updateStatusBanner(faceTracker.trackState.value.statusMessage)
-                        } else {
-                            SpaceBubbleStore.updateStatusBanner(
-                                if (prompted) "请在系统弹窗中允许相机与空间定位权限…" else "尚未授予相机视觉权限，请在系统设置中开启"
-                            )
+                        val isErrorOrStopped = !snapPerms.readbackReady ||
+                            state.trackerPhase == SpatialMlTrackerPhase.PERMISSION_DENIED ||
+                            state.trackerPhase == SpatialMlTrackerPhase.UNAVAILABLE_FALLBACK ||
+                            !faceTracker.isActivelyRunning()
+                        when {
+                            !snapPerms.readbackReady -> {
+                                SpaceBubbleStore.updateStatusBanner(
+                                    if (prompted) "请在系统弹窗中允许相机与空间定位权限…" else "尚未授予相机视觉权限，请在系统设置中开启"
+                                )
+                                SpaceBubbleStore.requestTrackerRetry()
+                            }
+                            isErrorOrStopped -> {
+                                faceTracker.start(isEmulator = false, forceRestart = true)
+                                SpaceBubbleStore.updateStatusBanner(faceTracker.trackState.value.statusMessage)
+                                SpaceBubbleStore.requestTrackerRetry()
+                            }
+                            else -> {
+                                // One-tap re-anchor right from the bottom dock without jumping the dock itself away from the pointer!
+                                SpaceBubbleStore.requestFacePinReacquire()
+                            }
                         }
-                        SpaceBubbleStore.requestTrackerRetry()
                     },
                 )
             }

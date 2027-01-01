@@ -83,7 +83,7 @@ fun SpeakerBubblePanel(
         } else {
             "${message.latencyMs}ms"
         }
-        val lockTag = if (!isEmulator && liveFaceLocked) " · 跟人锁定" else ""
+        val lockTag = if (!isEmulator && liveFaceLocked) " · 空间已锁" else ""
         eyebrowRole = message.roleLabel
         eyebrowDirection = message.directionLabel
         badgeText = (if (message.isStreaming) "$shortEngine · 翻译中" else "$shortEngine · $latencyText") + lockTag

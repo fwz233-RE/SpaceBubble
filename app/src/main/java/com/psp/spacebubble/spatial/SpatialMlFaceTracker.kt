@@ -129,32 +129,36 @@ internal class FaceLockConfirmationGate(
     private var lastU = 0f
     private var lastV = 0f
     private var lastBoxH = 0f
-    private var outlierJumpStreak = 0
+    private val acquireMedianX = RollingMedian5()
+    private val acquireMedianY = RollingMedian5()
+    private val acquireMedianZ = RollingMedian5()
 
     fun reset() {
         isConfirmedLocked = false
         candidateStreak = 0
         lastCandidateAtMs = 0L
-        outlierJumpStreak = 0
+        acquireMedianX.reset()
+        acquireMedianY.reset()
+        acquireMedianZ.reset()
     }
 
     fun evaluate(candidate: DecodedCameraFace?, nowMs: Long): DecodedCameraFace? {
         if (candidate == null) {
             candidateStreak = 0
-            outlierJumpStreak = 0
+            if (!isConfirmedLocked) {
+                acquireMedianX.reset()
+                acquireMedianY.reset()
+                acquireMedianZ.reset()
+            }
             return null
         }
 
         if (isConfirmedLocked) {
-            val uvJump = hypot(candidate.centerU - lastU, candidate.centerV - lastV)
-            if (uvJump > maxLockedJumpUvPx) {
-                // Reject 1-2 frame background distraction jumps; require 3 consistent frames at the new spot
-                outlierJumpStreak++
-                if (outlierJumpStreak < 3) {
-                    return null
-                }
+            if (candidate.score < SpatialMlFaceTracker.SUSTAIN_FACE_SCORE) {
+                return null
             }
-            outlierJumpStreak = 0
+            // Do NOT reject large 2D camera-pixel jumps here: turning the wearer's own head sweeps a
+            // stationary speaker across 580x326 pixels! 3D outlier & passerby rejection belongs in Stage world space.
             lastU = candidate.centerU
             lastV = candidate.centerV
             lastBoxH = candidate.boxHeightPx
@@ -165,6 +169,9 @@ internal class FaceLockConfirmationGate(
         // Currently unlocked: require strict acquisition score + consecutive spatially coherent frames
         if (candidate.score < SpatialMlFaceTracker.ACQUIRE_FACE_SCORE) {
             candidateStreak = 0
+            acquireMedianX.reset()
+            acquireMedianY.reset()
+            acquireMedianZ.reset()
             return null
         }
 
@@ -177,7 +184,13 @@ internal class FaceLockConfirmationGate(
             candidateStreak++
         } else {
             candidateStreak = 1
+            acquireMedianX.reset()
+            acquireMedianY.reset()
+            acquireMedianZ.reset()
         }
+        val medX = acquireMedianX.pushAndMedian(candidate.position.x)
+        val medY = acquireMedianY.pushAndMedian(candidate.position.y)
+        val medZ = acquireMedianZ.pushAndMedian(candidate.position.z)
         lastU = candidate.centerU
         lastV = candidate.centerV
         lastBoxH = candidate.boxHeightPx
@@ -185,8 +198,7 @@ internal class FaceLockConfirmationGate(
 
         if (candidateStreak >= confirmFramesRequired) {
             isConfirmedLocked = true
-            outlierJumpStreak = 0
-            return candidate
+            return candidate.copy(position = Vector3(medX, medY, medZ))
         }
         return null
     }
@@ -207,9 +219,31 @@ class SpatialMlFaceTracker(
     private var generation: Long = 0L
     @Volatile
     private var startedWithSpatialDataPerm: Boolean = false
+    @Volatile
+    private var worldAnchorPinned: Boolean = false
+    @Volatile
+    private var anchorResetEpoch: Long = 0L
 
     private val _trackState = MutableStateFlow(LiveFaceTrackFrame())
     val trackState: StateFlow<LiveFaceTrackFrame> = _trackState.asStateFlow()
+
+    fun setWorldAnchorPinned(pinned: Boolean) {
+        worldAnchorPinned = pinned
+    }
+
+    fun notifyWorldAnchorReset() {
+        worldAnchorPinned = false
+        anchorResetEpoch++
+        val cur = _trackState.value
+        if (cur.phase == SpatialMlTrackerPhase.TRACKING_FACE_LOCKED) {
+            _trackState.value = cur.copy(
+                phase = SpatialMlTrackerPhase.RUNNING_SEARCHING,
+                hasFaceLock = false,
+                cameraSpacePosition = null,
+                statusMessage = "正在重新锁定眼前空间锚点…",
+            )
+        }
+    }
 
     fun isActivelyRunning(): Boolean {
         if (workerJob?.isActive != true) return false
@@ -405,22 +439,29 @@ class SpatialMlFaceTracker(
             var seq = 0L
             var executedFrames = 0L
             var consecutiveErrors = 0
-            var lastValidPose: Vector3? = null
             var lastValidConfidence = 0f
-            var lastValidSeq = 0L
-            var lastValidCaptureMs = 0L
-            var lastValidAtMs = 0L
             var lastValidUsedStereo = false
-            var calibratedFocalPx = DEFAULT_VST_FOCAL_PX
+            val calibratedFocalPx = DEFAULT_VST_FOCAL_PX
             var cachedCamIntrinsics: FloatArray? = null
             var lastValidStereoZ = -1.55f
             var lastValidStereoAtMs = 0L
-            val lockGate = FaceLockConfirmationGate()
+            var hasLockedStereoInSession = false
+            var observedResetEpoch = anchorResetEpoch
+            val lockGate = FaceLockConfirmationGate(confirmFramesRequired = SESSION_ACQUIRE_FRAMES)
             val stereoDepthMedian = RollingMedian5()
             val boxHeightMedian = RollingMedian5()
 
             while (scope.isActive && gen == generation) {
                 val frameStart = SystemClock.elapsedRealtime()
+                if (observedResetEpoch != anchorResetEpoch) {
+                    observedResetEpoch = anchorResetEpoch
+                    hasLockedStereoInSession = false
+                    lastValidConfidence = 0f
+                    lastValidStereoAtMs = 0L
+                    lockGate.reset()
+                    stereoDepthMedian.reset()
+                    boxHeightMedian.reset()
+                }
                 try {
                     val detTask = detection.pipeline.submit(detection.submitBindings, null, waitFor)
                     val dispTask = display.pipeline.submit(display.submitBindings, null, detTask)
@@ -440,7 +481,11 @@ class SpatialMlFaceTracker(
                     }
 
                     val now = SystemClock.elapsedRealtime()
-                    val minScoreForFrame = if (lockGate.isConfirmedLocked) SUSTAIN_FACE_SCORE else ACQUIRE_FACE_SCORE
+                    val isPinned = worldAnchorPinned
+                    val minScoreForFrame = if (lockGate.isConfirmedLocked || isPinned) SUSTAIN_FACE_SCORE else ACQUIRE_FACE_SCORE
+                    // Once real stereo depth has succeeded in this anchor session, NEVER fall back to 2D-box
+                    // pinhole depth guessing when stereo drops out on side-profiles or FOV edges (eliminates bellows!)
+                    val allowPinhole = !hasLockedStereoInSession
                     val rawCandidate: DecodedCameraFace?
                     if (facePacketTensor != null) {
                         val packet = readFloatTensor(facePacketTensor, FACE_PACKET_FLOATS)
@@ -457,6 +502,7 @@ class SpatialMlFaceTracker(
                             minScore = minScoreForFrame,
                             stereoDepthMedian = stereoDepthMedian,
                             boxHeightMedian = boxHeightMedian,
+                            allowPinholeFallback = allowPinhole,
                         )
                     } else {
                         val poseMat = readFloatTensor(checkNotNull(framePoseTensor), POSE_MAT_FLOATS)
@@ -477,6 +523,7 @@ class SpatialMlFaceTracker(
                             focalPx = calibratedFocalPx,
                             camMatrix = cachedCamIntrinsics,
                             minScore = minScoreForFrame,
+                            allowPinholeFallback = allowPinhole,
                         )
                     }
 
@@ -485,20 +532,19 @@ class SpatialMlFaceTracker(
 
                     if (confirmed != null) {
                         seq++
-                        confirmed.calibratedFocalSample?.let { instFocal ->
-                            calibratedFocalPx = calibratedFocalPx * 0.85f + instFocal * 0.15f
-                        }
                         if (confirmed.usedStereoDepth) {
+                            hasLockedStereoInSession = true
                             lastValidStereoZ = confirmed.position.z
                             lastValidStereoAtMs = now
                         }
-                        lastValidPose = confirmed.position
                         lastValidConfidence = confirmed.score
-                        lastValidSeq = seq
-                        lastValidCaptureMs = frameStart
-                        lastValidAtMs = now
                         lastValidUsedStereo = confirmed.usedStereoDepth
-                        val depthTag = if (confirmed.usedStereoDepth) "双目3D" else "2D框测距"
+                        val depthTag = if (confirmed.usedStereoDepth) "双目3D" else "屏幕定距"
+                        val lockedMsg = if (worldAnchorPinned) {
+                            "已钉死空间锚点 ($depthTag · 8Hz 大位移巡检中)"
+                        } else {
+                            "已捕获人脸 ($depthTag) · 正在锁定空间锚点…"
+                        }
                         publishIfCurrent(
                             gen,
                             LiveFaceTrackFrame(
@@ -511,34 +557,31 @@ class SpatialMlFaceTracker(
                                 captureElapsedMs = frameStart,
                                 updatedAtMs = now,
                                 usedStereoDepth = confirmed.usedStereoDepth,
-                                statusMessage = "已锁定人头 ($depthTag · 置信度 ${(confirmed.score * 100).toInt()}%)",
+                                statusMessage = lockedMsg,
                             )
                         )
-                    } else if (lastValidPose != null && (now - lastValidAtMs) <= FACE_HOLD_MS) {
+                    } else if (worldAnchorPinned) {
+                        // World anchor is already latched in 3D Stage coordinates: NEVER drop lock or blink UI
+                        // when the wearer turns their head away or the speaker looks down!
+                        val depthTag = if (lastValidUsedStereo || hasLockedStereoInSession) "双目3D" else "屏幕定距"
                         publishIfCurrent(
                             gen,
                             LiveFaceTrackFrame(
                                 phase = SpatialMlTrackerPhase.TRACKING_FACE_LOCKED,
                                 hasFaceLock = true,
-                                cameraSpacePosition = lastValidPose,
+                                cameraSpacePosition = null,
                                 confidence = lastValidConfidence,
-                                sequence = lastValidSeq,
+                                sequence = seq,
                                 executedFrames = executedFrames,
-                                captureElapsedMs = lastValidCaptureMs,
+                                captureElapsedMs = frameStart,
                                 updatedAtMs = now,
                                 usedStereoDepth = lastValidUsedStereo,
-                                statusMessage = "保持人头世界锚点…",
+                                statusMessage = "已钉死空间锚点 ($depthTag · 自由转头零抖动)",
                             )
                         )
                     } else {
-                        if (lastValidPose != null) {
-                            lockGate.reset()
-                            stereoDepthMedian.reset()
-                            boxHeightMedian.reset()
-                        }
-                        lastValidPose = null
                         val searchStatus = if (executedFrames > 0L) {
-                            "SpatialML 实时扫描中（已处理 $executedFrames 帧）· 请将人脸对准正前方视野"
+                            "SpatialML 寻人中（已处理 $executedFrames 帧）· 请将正前方对准说话人"
                         } else {
                             "SpatialML 管线已提交，等待透视相机首帧输出…"
                         }
@@ -615,7 +658,12 @@ class SpatialMlFaceTracker(
                 }
 
                 val elapsed = SystemClock.elapsedRealtime() - frameStart
-                delay((FRAME_INTERVAL_MS - elapsed).coerceAtLeast(2L))
+                val targetIntervalMs = if (worldAnchorPinned && lockGate.isConfirmedLocked) {
+                    FRAME_INTERVAL_PINNED_MS
+                } else {
+                    FRAME_INTERVAL_UNLOCKED_MS
+                }
+                delay((targetIntervalMs - elapsed).coerceAtLeast(2L))
             }
             return false
         } catch (ce: CancellationException) {
@@ -690,14 +738,15 @@ class SpatialMlFaceTracker(
         private const val MIN_SQUARE_ASPECT = 0.52f
         private const val MAX_SQUARE_ASPECT = 1.72f
         private const val MIN_STEREO_DEPTH_M = 0.38f
-        private const val MAX_STEREO_DEPTH_M = 4.20f
+        private const val MAX_STEREO_DEPTH_M = 3.20f
 
         private const val MIN_VALID_SCALE = 0.012f
+        private const val SESSION_ACQUIRE_FRAMES = 5
         private const val SERVICE_READY_TIMEOUT_MS = 8_000L
         private const val READY_POLL_MS = 120L
         private const val INFERENCE_SETTLE_MS = 15L
-        private const val FRAME_INTERVAL_MS = 50L
-        private const val FACE_HOLD_MS = 1_200L
+        private const val FRAME_INTERVAL_UNLOCKED_MS = 55L
+        private const val FRAME_INTERVAL_PINNED_MS = 125L // 8Hz low-power background relocation patrol once pinned
         private const val ERROR_BACKOFF_MS = 350L
         private const val MAX_CONSECUTIVE_ERRORS = 6
         private const val MAX_AUTO_HEAL_RETRIES = 4
@@ -720,6 +769,7 @@ class SpatialMlFaceTracker(
             minScore: Float = ACQUIRE_FACE_SCORE,
             stereoDepthMedian: RollingMedian5? = null,
             boxHeightMedian: RollingMedian5? = null,
+            allowPinholeFallback: Boolean = true,
         ): DecodedCameraFace? {
             if (packet.size < FACE_PACKET_FLOATS) return null
             if (!packet[0].isFinite() || packet[0] < 0.5f) return null
@@ -770,6 +820,10 @@ class SpatialMlFaceTracker(
                 )
             }
 
+            if (!allowPinholeFallback) {
+                return null
+            }
+
             return recoverPinholeFacePosition(
                 x1 = x1,
                 y1 = y1,
@@ -794,6 +848,7 @@ class SpatialMlFaceTracker(
             focalPx: Float = DEFAULT_VST_FOCAL_PX,
             camMatrix: FloatArray? = null,
             minScore: Float = ACQUIRE_FACE_SCORE,
+            allowPinholeFallback: Boolean = true,
         ): DecodedCameraFace? {
             if (poseMat.size < POSE_MAT_FLOATS) return null
             val score = detVec?.getOrNull(4)?.takeIf { it.isFinite() } ?: 1.0f
@@ -837,7 +892,7 @@ class SpatialMlFaceTracker(
                 )
             }
 
-            if (hasValid2dBox) {
+            if (hasValid2dBox && allowPinholeFallback) {
                 return recoverPinholeFacePosition(
                     x1 = x1,
                     y1 = y1,

@@ -425,6 +425,7 @@ data class SpaceBubbleUiState(
     val liveFaceConfidence: Float = 0f,
     val permissionRetryNonce: Int = 0,
     val worldAnchorResetNonce: Int = 0,
+    val facePinReacquireNonce: Int = 0,
     val micToggleRequestNonce: Int = 0,
     val asrModelReady: Boolean = false,
     val asrStatusNote: String = "Zipformer 流式模型检测中",
@@ -474,7 +475,17 @@ object SpaceBubbleStore {
             it.copy(
                 worldAnchorResetNonce = it.worldAnchorResetNonce + 1,
                 isBubbleDismissed = false,
-                statusBanner = "已将空间字幕锚点重置到当前正前方世界坐标",
+                statusBanner = "已将空间字幕锚点与控制栏重置到当前正前方世界坐标",
+            )
+        }
+    }
+
+    fun requestFacePinReacquire() {
+        _state.update {
+            it.copy(
+                facePinReacquireNonce = it.facePinReacquireNonce + 1,
+                isBubbleDismissed = false,
+                statusBanner = "已解除旧空间锚点，请看向说话人重新落锁",
             )
         }
     }
